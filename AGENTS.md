@@ -4,8 +4,9 @@ A library that shows unmodified Wayland apps (foot, nautilus) in a web page:
 **core** (`core/`, Zig compositor → wasm), **relay** (`server/`, Zig; owns the
 Wayland socket, intercepts fd-carrying messages) and **client** (`lib/`,
 TypeScript; npm subpaths `wland/client` (engine + view · input · wm modules
-composed, all re-exported) · `wland/engine` · `wland/headless`, the last a
-DOM-free scene for Node scripts and tests).
+composed, all re-exported) · `wland/engine` · `wland/headless`, a
+DOM-free scene for Node scripts and tests · `wland/keymaps`, built-in
+keyboard layouts).
 Relay ⇄ engine speak STREAM v2 over a WebSocket or a byte stream; pixels travel in the
 stream (copy) or stay in shared memory by handle (procfd/kwshm — the
 unkernel path); GPU clients' dmabufs are copied like shm (`--dmabuf
@@ -45,6 +46,7 @@ node tools/headless-e2e-test.ts  # app fixtures ⇄ wland/headless over the rela
 WLAND_E2E_APPS=real node tools/headless-e2e-test.ts  # ...with the real apps (foot, nautilus, weston…; any E2E)
 (cd web && bun run build)     # the demo page (fully in-page, not in the package; no test uses it)
 python3 tools/gen_protocol.py # after touching protocol/*.xml
+python3 tools/gen_keymaps.py  # after changing its layout list (needs xkbcli: libxkbcommon-utils)
 ```
 
 ## How the current design holds together (why + the rest: `.agents/gotchas.md`)
@@ -171,6 +173,16 @@ any of them (update this list when it does).
 - `activated` follows keyboard focus (keyboardEnter/Leave reconfigure the
   toplevel); a 'surface' event with role none means unmapped — the role
   object went, or attach(NULL) was committed.
+- The keymap is the embedder's (`EngineOptions.keymap`, `setKeymap`; xkb
+  text, `wland/keymaps` has built-in layouts, US by default): the core
+  sends it verbatim (it never parses it) with a modifier-key table the
+  engine reads from the same text (lib/keymap.ts: AltRight is Mod5 where
+  the layout makes it ISO_Level3_Shift), resends to bound keyboards on a
+  change; wland_init starts from the built-in, so the engine re-applies it
+  per link. On a session link init's 4th word says a set_keymap (CALL 41)
+  follows, else the relay's core goes back to US. Input's level fixes and
+  headless type() go by `engine.keymap()` (char → key + level), never a
+  hardcoded US table.
 - Presentation feedback is the core's on every link (latched by commit,
   presented/discarded at the next tick); `presented` crosses as a PRESENTED
   frame whose time the relay overwrites with its CLOCK_MONOTONIC — no

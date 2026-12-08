@@ -62,6 +62,12 @@ export interface WlandOptions {
    *  (ViewWindow / WindowEntry); without one they stay frameless (wland
    *  draws none). */
   decorations?: 'client' | 'server';
+  /** The keyboard layout apps are sent (EngineOptions.keymap): xkb keymap
+   *  text — `wland/keymaps` has the built-in layouts (layoutKeymap('de'),
+   *  and detectLayout() to guess the browser's). Default US. Keys go to
+   *  apps by position, so this should match the user's layout;
+   *  `engine.setKeymap` switches it at runtime. */
+  keymap?: string;
   /** Default: wland.wasm next to the engine module. */
   wasm?: string | URL | BufferSource | WebAssembly.Module;
   /** Pin the scale apps render at: a device pixel ratio, integer or
@@ -284,6 +290,7 @@ export async function createWland(options: WlandOptions): Promise<Wland> {
       buffers: options.buffers,
       gpu: options.gpu,
       decorations: options.decorations,
+      keymap: options.keymap,
       // a 2D-only view takes buffer-source commits swizzled by the core; a GL
       // view takes the rows as written (its shader swaps channels)
       rgba: !view.webgl,

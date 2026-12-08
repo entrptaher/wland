@@ -15,8 +15,8 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   create_pool → buffer backend (copy: snapshot + ship pixels; procfd/kwshm:
   name the memory, release on ACK) · linux-dmabuf params.add → dmabuf
   backend (opt-in `--dmabuf`; readback: map + copy like shm; virtgpu: name
-  the virtio-gpu resource, release on ACK) · keymap and
-  dmabuf format table → memfd · clipboard/primary pipes → token table (and,
+  the virtio-gpu resource, release on ACK) · keymap (the embedder's text,
+  verbatim) and dmabuf format table → memfd · clipboard/primary pipes → token table (and,
   for the engine's own selection reads and writes, a pipe it makes and
   reads / the core's bytes it keeps and writes: FDMSG pipe_read and
   own_pipe, one capped writer thread).
@@ -51,7 +51,7 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   doc kept outside this repo (§6 checklist, §7 open questions). kwshm (real
   ioctl), vsock and kwemu have never run the relay here.
 - **Feature candidates** (not started; a rough value order, not a commitment):
-  non-US keymaps · surviving a link reset (snapshot restore) · minimized
+  surviving a link reset (snapshot restore) · minimized
   windows' frame callbacks held over WS too (see Current limits).
   Protocols foot warns about on its first unkernel run (2026-11):
   - `xdg-activation-v1` (staging; foot: urgency/focus requests, launchers
@@ -723,11 +723,17 @@ Any of them is fair game to lift.
   weston-presentation-shm's f2c column assumes the presentation clock, so
   it reads garbage on a stream link). Input event times are the page's
   clock everywhere.
-- Keymap is canned US; composed input (dead keys, CJK, emoji) works via
+- One keymap for every app, one group (`EngineOptions.keymap`, US by
+  default; `wland/keymaps`: 32 xkeyboard-config layouts, detectLayout via
+  navigator.keyboard.getLayoutMap, Chromium only). No per-app layouts, no
+  group switching (so Russian etc. have no Latin group for shortcuts).
+  macOS Option is xkb Alt (not the Mac layout's characters); Windows
+  AltGr arrives as ControlLeft + AltRight (apps see Ctrl too: not
+  filtered). Composed input (dead keys, CJK, emoji) works via
   text-input-v3 + a hidden IME sink, and so does text an on-screen
   keyboard inserts uncomposed (beforeinput insertText). An app without an
-  enabled text input gets only what the US keymap types (no emoji or €:
-  that needs a per-conn keymap swap, wtype's trick).
+  enabled text input gets only what its keymap types (no emoji: that
+  needs a per-conn keymap swap, wtype's trick).
 - One zwp_text_input_v3 per client: a second get_text_input replaces the
   first, which gets no leave and no more events (GTK3/4 make one, on their
   seat; Firefox's goes through GTK's). Wayland seat objects beyond 8 of a

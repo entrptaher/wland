@@ -8,11 +8,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { installFakeDom } from './fake-dom.ts';
 import { createEngine, NO_SELECTION_BRIDGE, readSelectionText, setSelectionText, TEXT_MIMES, type Engine, type Link, type LinkCallbacks } from '../lib/engine.ts';
 import { createView } from '../lib/view.ts';
 import { createInput } from '../lib/input.ts';
 import { createClipboardBridge } from '../lib/clipboard.ts';
+import { parseKeymap, type KeymapInfo } from '../lib/keymap.ts';
+import { layoutKeymap } from '../lib/keymaps.ts';
 import { createWland } from '../lib/client.ts';
 
 const wasm = await readFile(new URL('../lib/wland.wasm', import.meta.url));
@@ -312,7 +315,8 @@ function fakeNavigator(permission: string | 'throws' = 'prompt') {
 /** A fake engine recording what the page side asks of it, in order.
  *  `relay.bridges`: what selectionBridged() says (its relay's FEATURE
  *  selection_cache); `relay.reads`: readSelection calls. */
-function fakeEngine(appText: Record<number, string> = {}, recordLocks = false) {
+const usKeymap = parseKeymap(readFileSync(new URL('../core/src/us.xkb', import.meta.url), 'utf8'));
+function fakeEngine(appText: Record<number, string> = {}, recordLocks = false, keymap: KeymapInfo = usKeymap) {
   const calls: any[] = [];
   let sel = { conn: 0, mimes: [] as string[] };
   const relay = { bridges: true as boolean | null, reads: 0 };
@@ -326,6 +330,7 @@ function fakeEngine(appText: Record<number, string> = {}, recordLocks = false) {
         return true;
       };
       if (name === 'readSelection') return () => { relay.reads++; return Promise.resolve(appText[sel.conn] != null ? enc.encode(appText[sel.conn]) : null); };
+      if (name === 'keymap') return () => keymap;
       if (name === 'keyboardLocks') return (...args: unknown[]) => { if (recordLocks) calls.push(['keyboardLocks', ...args]); };
       return (...args: unknown[]) => { calls.push([name, ...args]); };
     },
@@ -336,13 +341,13 @@ function fakeEngine(appText: Record<number, string> = {}, recordLocks = false) {
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
 function pageSetup(appText: Record<number, string> = {}, permission: string | 'throws' = 'prompt',
-  opts: { platform?: string; recordLocks?: boolean; clipboard?: boolean } = {}) {
+  opts: { platform?: string; recordLocks?: boolean; clipboard?: boolean; keymap?: string } = {}) {
   const dom = installFakeDom();
   const nav = fakeNavigator(permission);
   const g = globalThis.navigator as any;
   if (opts.platform !== undefined) Object.defineProperty(g, 'platform', { configurable: true, value: opts.platform });
   const container = dom.container();
-  const fe = fakeEngine(appText, opts.recordLocks);
+  const fe = fakeEngine(appText, opts.recordLocks, opts.keymap ? parseKeymap(layoutKeymap(opts.keymap)) : usKeymap);
   const view = createView({ container, webgl: 'never' });
   const logs: string[] = [];
   const bridge = createClipboardBridge({ engine: fe.engine, container, log: (l) => logs.push(l) });
@@ -1163,6 +1168,48 @@ test('input: text inserted outside a composition (an on-screen keyboard\'s emoji
     assert.deepEqual(seen(), ['+42', '+30', '-30', '-42', '+48', '-48']);
     await settle(); // (the text-input toggles refocused the sink: its blur check runs in a microtask)
   } finally { t.done(); }
+});
+
+test('input, non-US keymap: the level fix follows the app\'s keymap (German: "!" on Digit1 gets Shift, "@" is AltGr+Q and left alone; French: Shift+Digit1 typing "1" is the plain key, an on-screen "1" on Digit1 gets Shift); text with no key event types at AltGr levels too', async () => {
+  for (const layout of ['de', 'fr']) {
+    const t = pageSetup({}, 'prompt', { keymap: layout });
+    try {
+      const keys = () => t.calls.filter((c) => c[0] === 'key').map((c) => `${c[4] ? '+' : '-'}${c[3]}`);
+      const tap = (code: string, init: Record<string, unknown>) => {
+        t.sink.dispatch('keydown', t.keyEv(code, init));
+        t.sink.dispatch('keyup', t.keyEv(code, init));
+      };
+      if (layout === 'de') {
+        tap('Digit1', { key: '!' }); // on-screen "!": Shift+1 on German too
+        assert.deepEqual(keys(), ['+42', '+2', '-2', '-42']);
+        t.calls.length = 0;
+        // AltGr+Q types "@": the app's keymap has it there, a plain key path
+        t.sink.dispatch('keydown', t.keyEv('AltRight', { key: 'AltGraph' }));
+        tap('KeyQ', { key: '@' });
+        t.sink.dispatch('keyup', t.keyEv('AltRight', { key: 'AltGraph' }));
+        assert.deepEqual(keys(), ['+100', '+16', '-16', '-100']);
+        t.calls.length = 0;
+        tap('', { key: '#' }); // no code: German's # is its own key (BackSlash)
+        assert.deepEqual(keys(), ['+43', '-43']);
+        // text input off: €, @ and { at AltGr (100) levels; z is KeyY's
+        t.calls.length = 0;
+        const ev = { inputType: 'insertText', data: '€@{z', isComposing: false, prevented: false, preventDefault() { ev.prevented = true; } };
+        t.sink.dispatch('beforeinput', ev);
+        assert.deepEqual(keys(), ['+100', '+18', '-18', '-100', '+100', '+16', '-16', '-100', '+100', '+8', '-8', '-100', '+21', '-21']);
+      } else {
+        // a French keyboard's Shift+Digit1 is "1": the app's keymap agrees
+        t.sink.dispatch('keydown', t.keyEv('ShiftLeft', { key: 'Shift', shiftKey: true }));
+        tap('Digit1', { key: '1', shiftKey: true });
+        t.sink.dispatch('keyup', t.keyEv('ShiftLeft', { key: 'Shift' }));
+        assert.deepEqual(keys(), ['+42', '+2', '-2', '-42']);
+        t.calls.length = 0;
+        tap('Digit1', { key: '&' }); // and plain Digit1 is "&"
+        tap('Digit1', { key: '1' }); // an on-screen "1" there: Shift around it
+        assert.deepEqual(keys(), ['+2', '-2', '+42', '+2', '-2', '-42']);
+      }
+      await settle();
+    } finally { t.done(); }
+  }
 });
 
 test('input (Apple): Cmd+V is the paste chord and reaches the app as a whole Ctrl+V after the selection; Cmd+C as Ctrl+C; Ctrl+V is a plain key, sent at once', async () => {

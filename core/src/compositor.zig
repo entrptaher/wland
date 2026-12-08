@@ -211,28 +211,59 @@ pub const SrvObjFn = *const fn (ctx: ?*anyopaque, conn_id: u32, object_id: u32, 
 /// ids default to wl_data_offer (data_offer.receive = opcode 1) in the relay.
 pub const srvobj_kind_primary_offer: u32 = 1;
 
-/// Canned us-layout xkb keymap shipped to every keyboard client.
+/// The built-in keymap (US layout, `xkbcli compile-keymap --layout us`):
+/// what every wl_keyboard is sent until the embedder sets its own
+/// (setKeymap).
 pub const keymap_text = @embedFile("us.xkb");
+/// setKeymap's limits: the text (a compiled keymap is ~70K) and the
+/// modifier keys.
+pub const max_keymap_len = 1 << 20;
+pub const max_key_mods = 64;
 
-// linux evdev codes the modifier tracker cares about
-const key_leftshift = 42;
-const key_rightshift = 54;
-const key_leftctrl = 29;
-const key_rightctrl = 97;
-const key_leftalt = 56;
-const key_rightalt = 100;
-const key_leftmeta = 125;
-const key_rightmeta = 126;
-const key_capslock = 58;
-const key_numlock = 69;
+/// A modifier key of the keymap: holding `key` (evdev) sets `mask` in
+/// wl_keyboard.modifiers `depressed`; a `lock` key's press toggles it in
+/// `locked` instead (Caps Lock, NumLock). The masks are the keymap's real
+/// modifiers (Shift 1, Lock 2, Control 4, Mod1 8 … Mod5 128). Packed for
+/// the embedder ABI as one u32: key | mask << 16 | lock << 24.
+pub const KeyMod = struct {
+    key: u16,
+    mask: u8,
+    lock: bool = false,
 
-// mod masks matching the canned us keymap
-const mod_shift: u32 = 1 << 0;
+    pub fn unpack(v: u32) KeyMod {
+        return .{ .key = @truncate(v), .mask = @truncate(v >> 16), .lock = (v >> 24) & 1 != 0 };
+    }
+};
+
+/// The modifier keys of us.xkb (lib/keymap.ts derives the same from its
+/// text): Shift, Control, Alt (Mod1; AltRight too), Super (Mod4), the
+/// lock keys.
+pub const us_key_mods = [_]KeyMod{
+    .{ .key = 42, .mask = 1 },  .{ .key = 54, .mask = 1 }, // Shift
+    .{ .key = 29, .mask = 4 },  .{ .key = 97, .mask = 4 }, // Control
+    .{ .key = 56, .mask = 8 },  .{ .key = 100, .mask = 8 }, // Mod1 (Alt)
+    .{ .key = 125, .mask = 64 }, .{ .key = 126, .mask = 64 }, // Mod4 (Super)
+    .{ .key = 58, .mask = 2, .lock = true }, // Caps Lock
+    .{ .key = 69, .mask = 16, .lock = true }, // NumLock (Mod2)
+};
+
+/// Read packed KeyMods (u32 little-endian each) into `out`. Null: not a
+/// whole number of entries, too many, or one with no mask.
+pub fn decodeKeyMods(bytes: []const u8, out: *[max_key_mods]KeyMod) ?[]const KeyMod {
+    if (bytes.len % 4 != 0 or bytes.len / 4 > max_key_mods) return null;
+    const n = bytes.len / 4;
+    for (0..n) |i| {
+        const m = KeyMod.unpack(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
+        if (m.mask == 0) return null;
+        out[i] = m;
+    }
+    return out[0..n];
+}
+
+// the seat's lock modifiers (keyboardLocks, lockState): the keymap's Lock
+// and Mod2 (`modifier_map Mod2 { <NMLK> }`, the keypad types' NumLock)
 const mod_lock: u32 = 1 << 1;
-const mod_ctrl: u32 = 1 << 2;
-const mod_alt: u32 = 1 << 3;
-const mod_num: u32 = 1 << 4; // Mod2: `modifier_map Mod2 { <NMLK> }`, the keypad types' NumLock
-const mod_super: u32 = 1 << 6;
+const mod_num: u32 = 1 << 4;
 
 pub const Role = enum(u32) { none = 0, toplevel = 1, subsurface = 2, cursor = 3, popup = 4, dnd_icon = 5 };
 
@@ -1279,6 +1310,11 @@ pub const Compositor = struct {
     /// lock keys toggle them, and the embedder sets both from the browser's
     /// real state (keyboardLocks) before the keys that depend on them.
     mods_locked: u32 = mod_num,
+    /// The keymap every wl_keyboard is sent (setKeymap), owned unless it is
+    /// the built-in one, and its modifier keys (`key_mods_len` of them).
+    keymap: []const u8 = keymap_text,
+    key_mods: [max_key_mods]KeyMod = us_key_mods ++ [_]KeyMod{.{ .key = 0, .mask = 0 }} ** (max_key_mods - us_key_mods.len),
+    key_mods_len: u8 = us_key_mods.len,
     /// zwp_linux_buffer_params_v1.create made server-allocated wl_buffer
     /// `buffer_id` from `params_id` (the transport sends DMABUF_CREATED:
     /// the relay ties the params' fds to the new id). Called just before
@@ -1323,6 +1359,7 @@ pub const Compositor = struct {
         if (self.dmabuf) |d| self.gpa.free(d.table);
         if (self.own_selection) |*own| own.deinit(self.gpa);
         if (self.own_drag) |*own| own.deinit(self.gpa);
+        if (self.keymap.ptr != keymap_text.ptr) self.gpa.free(self.keymap);
     }
 
     /// The relay takes dmabufs (FEATURE linux_dmabuf, before any conn):
@@ -3919,9 +3956,9 @@ pub const Compositor = struct {
         const msg = wire.encodeMessage(&buf, keyboard_id, opcode, &.{
             .{ .uint = 1 },
             .fd,
-            .{ .uint = keymap_text.len + 1 },
+            .{ .uint = @intCast(self.keymap.len + 1) },
         });
-        fdmsg_fn(self.ctx, conn_id, 2, msg, keymap_text); // kind 2 = keymap
+        fdmsg_fn(self.ctx, conn_id, 2, msg, self.keymap); // kind 2 = keymap
         if (version >= 4) {
             self.sendEvent(conn_id, keyboard_id, "wl_keyboard", "repeat_info", &.{
                 .{ .int = 25 }, .{ .int = 400 },
@@ -5752,21 +5789,19 @@ pub const Compositor = struct {
         }, 1);
         // modifier bookkeeping (with no wl_keyboard too: the lock keys are
         // the seat's, and a keyboard made later is told the state)
-        const mod: u32 = switch (evdev_key) {
-            key_leftshift, key_rightshift => mod_shift,
-            key_leftctrl, key_rightctrl => mod_ctrl,
-            key_leftalt, key_rightalt => mod_alt,
-            key_leftmeta, key_rightmeta => mod_super,
-            else => 0,
-        };
         var changed = false;
-        if (mod != 0) {
-            const before = conn.mods_depressed;
-            if (pressed) conn.mods_depressed |= mod else conn.mods_depressed &= ~mod;
-            changed = conn.mods_depressed != before;
-        } else if ((evdev_key == key_capslock or evdev_key == key_numlock) and pressed) {
-            self.mods_locked ^= if (evdev_key == key_capslock) mod_lock else mod_num;
-            changed = true;
+        for (self.key_mods[0..self.key_mods_len]) |m| {
+            if (m.key != evdev_key) continue;
+            if (m.lock) {
+                if (pressed) {
+                    self.mods_locked ^= m.mask;
+                    changed = true;
+                }
+            } else {
+                const before = conn.mods_depressed;
+                if (pressed) conn.mods_depressed |= m.mask else conn.mods_depressed &= ~@as(u32, m.mask);
+                changed = changed or conn.mods_depressed != before;
+            }
         }
         if (changed) self.sendModifiers(conn_id, conn);
     }
@@ -5790,6 +5825,42 @@ pub const Compositor = struct {
     /// next link's compositor.
     pub fn lockState(self: *const Compositor) struct { caps_lock: bool, num_lock: bool } {
         return .{ .caps_lock = self.mods_locked & mod_lock != 0, .num_lock = self.mods_locked & mod_num != 0 };
+    }
+
+    /// The keymap from now on: `text` (an xkb keymap, as `xkbcli
+    /// compile-keymap` prints it; empty: the built-in us.xkb) and its
+    /// modifier keys (KeyMod; ignored for the built-in). Every wl_keyboard
+    /// already made is sent it at once (wl_keyboard.keymap may come at any
+    /// time), and the clients holding keyboard focus the modifiers again
+    /// (a client starts a fresh state on a new keymap). The same keymap
+    /// again changes nothing. The text is the embedder's word: the core
+    /// does not parse it.
+    pub fn setKeymap(self: *Compositor, text: []const u8, mods: []const KeyMod) error{ InvalidKeymap, OutOfMemory }!void {
+        if (text.len > max_keymap_len or mods.len > max_key_mods) return error.InvalidKeymap;
+        if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidKeymap; // (the relay appends the NUL)
+        const builtin = text.len == 0;
+        const new_mods: []const KeyMod = if (builtin) &us_key_mods else mods;
+        for (new_mods) |m| if (m.mask == 0) return error.InvalidKeymap;
+        const new_text = if (builtin) keymap_text else text;
+        if (std.mem.eql(u8, new_text, self.keymap) and keyModsEql(new_mods, self.key_mods[0..self.key_mods_len])) return;
+        const owned: []const u8 = if (builtin) keymap_text else try self.gpa.dupe(u8, text);
+        if (self.keymap.ptr != keymap_text.ptr) self.gpa.free(self.keymap);
+        self.keymap = owned;
+        @memcpy(self.key_mods[0..new_mods.len], new_mods);
+        self.key_mods_len = @intCast(new_mods.len);
+        var it = self.conns.iterator();
+        while (it.next()) |kv| {
+            const conn_id = kv.key_ptr.*;
+            const conn = kv.value_ptr.*;
+            for (conn.keyboards.slice()) |k| self.sendKeymap(conn_id, k.id, k.version);
+            if (conn.keyboard_focus != 0) self.sendModifiers(conn_id, conn);
+        }
+    }
+
+    fn keyModsEql(a: []const KeyMod, b: []const KeyMod) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| if (x.key != y.key or x.mask != y.mask or x.lock != y.lock) return false;
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -8280,6 +8351,78 @@ test "lock modifiers: NumLock (Mod2) starts locked; Caps Lock / NumLock keys tog
     try std.testing.expectEqual(@as(usize, 0), try S.locked(&sink, &got));
     comp.keyboardEnter(1, 6);
     try std.testing.expectEqualSlices(u32, &.{ num | lock }, got[0..try S.locked(&sink, &got)]);
+}
+
+test "setKeymap: bound keyboards get the new keymap at once (and a focused one its modifiers); its modifier keys drive depressed/locked (AltGr as Mod5, no Caps Lock); the same again sends nothing; empty = us.xkb; malformed refused" {
+    const T = WinTest;
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+    comp.fdmsg_fn = TestSink.fdmsg;
+    try T.setup(&comp, &sink);
+    try T.send(&comp, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 9, .id = 9 } } });
+    try T.send(&comp, 9, 1, &.{.{ .new_id = 11 }}); // get_keyboard
+    try std.testing.expectEqual(keymap_text.len, sink.fdmsg_aux_len);
+    comp.keyboardEnter(1, 6);
+    const mods_ev = comptime protocol.find("wl_keyboard").?.eventIndex("modifiers").?;
+    const S = struct {
+        // [depressed, locked] of the last wl_keyboard.modifiers since the last clear (null: none)
+        fn last(sink_: *TestSink) !?[2]u32 {
+            var vals: [wire.max_args]wire.Value = undefined;
+            var out: ?[2]u32 = null;
+            for (sink_.events.items) |ev| {
+                if (ev.object_id != 11 or ev.opcode != mods_ev) continue;
+                const a = try wire.decodeArgs(ev.bytes[wire.header_size..ev.len], &.{ .uint, .uint, .uint, .uint, .uint }, &vals);
+                out = .{ a[1].uint, a[3].uint };
+            }
+            sink_.events.clearRetainingCapacity();
+            return out;
+        }
+    };
+    // a German-like keymap: AltRight is ISO_Level3_Shift (Mod5), no Caps Lock key
+    const de = "xkb_keymap { xkb_keycodes { <RALT> = 108; }; xkb_symbols { key <RALT> { [ ISO_Level3_Shift ] }; }; };";
+    const de_mods = [_]KeyMod{ .{ .key = 42, .mask = 1 }, .{ .key = 100, .mask = 128 }, .{ .key = 69, .mask = 16, .lock = true } };
+    sink.events.clearRetainingCapacity();
+    const calls = sink.fdmsg_calls;
+    try comp.setKeymap(de, &de_mods);
+    try std.testing.expectEqual(calls + 1, sink.fdmsg_calls);
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_kind);
+    try std.testing.expectEqual(de.len, sink.fdmsg_aux_len);
+    try std.testing.expectEqualStrings(de, sink.fdmsg_aux[0..de.len]);
+    try std.testing.expectEqual([2]u32{ 0, 1 << 4 }, (try S.last(&sink)).?);
+    comp.keyboardKey(1, 0, 100, true); // AltGr: Mod5, not Mod1
+    try std.testing.expectEqual([2]u32{ 128, 1 << 4 }, (try S.last(&sink)).?);
+    comp.keyboardKey(1, 0, 100, false);
+    try std.testing.expectEqual([2]u32{ 0, 1 << 4 }, (try S.last(&sink)).?);
+    comp.keyboardKey(1, 0, 58, true); // not this keymap's Caps Lock
+    try std.testing.expectEqual(@as(?[2]u32, null), try S.last(&sink));
+    comp.keyboardKey(1, 0, 58, false);
+    // the same keymap again: nothing
+    try comp.setKeymap(de, &de_mods);
+    try std.testing.expectEqual(calls + 1, sink.fdmsg_calls);
+    // refused: a NUL, a modifier with no mask; nothing changes
+    try std.testing.expectError(error.InvalidKeymap, comp.setKeymap("a\x00b", &.{}));
+    try std.testing.expectError(error.InvalidKeymap, comp.setKeymap(de, &.{.{ .key = 1, .mask = 0 }}));
+    try std.testing.expectEqualStrings(de, comp.keymap);
+    // a keyboard made now gets it too
+    try T.send(&comp, 9, 1, &.{.{ .new_id = 12 }});
+    try std.testing.expectEqual(de.len, sink.fdmsg_aux_len);
+    // empty: back to us.xkb, AltRight is Alt (Mod1) again; both keyboards told
+    try comp.setKeymap("", &.{});
+    try std.testing.expectEqual(calls + 4, sink.fdmsg_calls);
+    try std.testing.expectEqual(keymap_text.len, sink.fdmsg_aux_len);
+    _ = try S.last(&sink);
+    comp.keyboardKey(1, 0, 100, true);
+    try std.testing.expectEqual(@as(u32, 8), (try S.last(&sink)).?[0]);
+    // packed for the ABI: key | mask << 16 | lock << 24
+    var buf: [max_key_mods]KeyMod = undefined;
+    const packed_mods = [_]u8{ 69, 0, 16, 1, 100, 0, 128, 0 };
+    const got = decodeKeyMods(&packed_mods, &buf).?;
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expect(got[0].key == 69 and got[0].mask == 16 and got[0].lock);
+    try std.testing.expect(got[1].key == 100 and got[1].mask == 128 and !got[1].lock);
+    try std.testing.expectEqual(@as(?[]const KeyMod, null), decodeKeyMods(packed_mods[0..3], &buf));
 }
 
 test "activated follows keyboard focus, in a configure that repeats the size; a size on its way is not read back" {

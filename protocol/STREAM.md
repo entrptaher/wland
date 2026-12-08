@@ -1228,7 +1228,9 @@ viewer sends fingers as the pointer; a relay before CALLs 39–40 / EVENT 20
 skips drag_begin and drag_data, so the drag CALLs that follow find no drag
 and change nothing (the viewer's dragAction() stays 0, its page shows no
 drop and cancels); one before drag_drop's `later` word drops with no
-bytes to come, so a drop's files (sent by a later drag_data) read empty.
+bytes to come, so a drop's files (sent by a later drag_data) read empty;
+one before CALL 41 ignores set_keymap and init's `keymap_follows` (apps keep
+the built-in US keymap).
 
 ### 0x0f CALL — an embedder call, viewer→relay only (session)
 
@@ -1241,7 +1243,7 @@ u8  args[len]
 
 | op | call | args |
 | --- | --- | --- |
-| 1 | init | i32 scale, i32 scale_120, u32 decorations (1 = the viewer draws window frames: EngineOptions.decorations 'server'; 0 or absent = client-side) |
+| 1 | init | i32 scale, i32 scale_120, u32 decorations (1 = the viewer draws window frames: EngineOptions.decorations 'server'; 0 or absent = client-side), u32 keymap_follows (1 = the viewer's set_keymap is its next CALL: the keymap apps have stays until it comes; 0 or absent = back to the built-in keymap. Sent only when 1) |
 | 2 | set_gpu_source | u32 has |
 | 3 | set_dpr | i32 scale, i32 scale_120 |
 | 4 | desktop_size | i32 w, i32 h |
@@ -1281,6 +1283,7 @@ u8  args[len]
 | 38 | touch_cancel | u32 conn (every point of the conn ends without its up: wl_touch.cancel) |
 | 39 | drag_begin | bytes mimes (NUL-separated, 1…32 distinct, each ≤ 256 bytes), u32 actions (1 copy \| 2 move) — the viewer's own drag (an HTML drag over its page): offered to the app under it like an app's drag, driven by drag_motion and drag_drop / drag_cancel; refused (logged, nothing begins) during an app's drag or malformed |
 | 40 | drag_data | bytes packed (set_selection's packing; len 0: none) — the viewer's drag's bytes, once, before drag_drop: receives held for them are answered |
+| 41 | set_keymap | bytes text (an xkb keymap; len 0: the built-in US), bytes mods (its modifier keys: u32 each, key \| mask << 16 \| lock << 24, as wland_set_keymap takes them) — every app's wl_keyboards are sent it at once, and keyboards made later; refused (logged, nothing changes) over 1 MiB, with a NUL, or a malformed mods list. Until the next viewer's init |
 
 **init is the attach.** A viewer sends it once, first, when it has seen
 FEATURE session (followed by its set_gpu_source / desktop_size /

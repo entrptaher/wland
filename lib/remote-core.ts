@@ -6,7 +6,8 @@
 // handles, motion coalescing, events — runs unchanged:
 //
 // - Stateless helpers stay the real wasm's: memory, wland_alloc/_free,
-//   wland_swizzle, wland_decode_buffer, wland_commit_notice, wland_version.
+//   wland_swizzle, wland_decode_buffer, wland_commit_notice, wland_version,
+//   wland_default_keymap_ptr/_len.
 // - A stateful call (input, output, window states, clipboard) is one CALL
 //   frame (0x0f) sent to the relay. Text and bytes arguments are (ptr, len)
 //   into wasm memory, as for the wasm export; they cross as `bytes`.
@@ -101,7 +102,7 @@ const CALLS: Record<string, readonly [number, string]> = {
   wland_touch_cancel: [38, 'u'],
 };
 const OP_PREEDIT = 17, OP_COMMIT_STRING = 18, OP_SET_SELECTION = 27, OP_READ_SELECTION = 28;
-const OP_DRAG_BEGIN = 39, OP_DRAG_DATA = 40;
+const OP_DRAG_BEGIN = 39, OP_DRAG_DATA = 40, OP_SET_KEYMAP = 41;
 
 /** A CALL (or EVENT) frame: `kinds` spells the arguments (u u32, i i32,
  *  d f64, b bytes = u32 len + bytes), little-endian, unpadded. Numbers
@@ -362,6 +363,8 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
     wland_swizzle: (...a) => real.wland_swizzle(...a),
     wland_decode_buffer: (ptr, len) => real.wland_decode_buffer(ptr, len),
     wland_commit_notice: (ptr, len) => real.wland_commit_notice(ptr, len),
+    wland_default_keymap_ptr: () => real.wland_default_keymap_ptr(),
+    wland_default_keymap_len: () => real.wland_default_keymap_len(),
 
     wland_on_frame: onFrame,
     // the relay runs the frame clock and notes buffer sizes itself
@@ -377,7 +380,17 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
       return 0;
     },
 
+    // init's 4th word, sent only when 1: the viewer's set_keymap follows
+    wland_init: (scale, scale120, decorations, keymapFollows) => keymapFollows
+      ? call(1, 'iiuu', scale, scale120, decorations, 1)
+      : call(1, 'iiu', scale, scale120, decorations),
     wland_keyboard_locks: (l) => { locks = l & 3; return call(16, 'u', l); },
+    // no synchronous result: the engine checked the text, the relay's core
+    // takes it (a relay before CALL 41 keeps its keymap)
+    wland_set_keymap: (tp, tl, mp, ml) => {
+      call(OP_SET_KEYMAP, 'bb', tl ? mem(tp, tl).slice() : new Uint8Array(0), ml ? mem(mp, ml).slice() : new Uint8Array(0));
+      return 1;
+    },
     wland_text_input_preedit: (conn, ptr, len, begin, end) =>
       call(OP_PREEDIT, 'ubii', conn, mem(ptr, len).slice(), begin, end),
     wland_text_input_commit_string: (conn, ptr, len) => call(OP_COMMIT_STRING, 'ub', conn, mem(ptr, len).slice()),
@@ -448,7 +461,7 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
     wland_external_buffers: () => 0,
   };
   for (const [name, [op, kinds]] of Object.entries(CALLS)) {
-    if (name === 'wland_keyboard_locks') continue; // (above: it also updates the mirror)
+    if (name === 'wland_keyboard_locks' || name === 'wland_init') continue; // (above)
     core[name as `wland_${string}`] = (...args: number[]) => call(op, kinds, ...args.slice(0, kinds.length));
   }
   // The core resets a conn's cursor to the default as its pointer leaves,

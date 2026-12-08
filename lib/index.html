@@ -71,6 +71,16 @@
 <div id="hint"><div><h1>No windows yet</h1><p>Launch an app from a shell:</p><code>npx wland run foot</code></div></div>
 <script type="module">
 import { createWland } from './client.mjs';
+import { detectLayout, layoutKeymap, KEYMAP_LAYOUTS } from './keymaps.mjs';
+
+// the keyboard layout apps get: ?layout=de (a built-in name), else the
+// browser's as far as it tells (Chromium), else US
+async function keymap() {
+  const asked = new URLSearchParams(location.search).get('layout');
+  if (asked && !Object.hasOwn(KEYMAP_LAYOUTS, asked)) console.warn(`wland: no built-in layout ${asked}`);
+  const name = asked && Object.hasOwn(KEYMAP_LAYOUTS, asked) ? asked : await detectLayout();
+  return name ? layoutKeymap(name) : undefined;
+}
 
 const $ = (id) => document.getElementById(id);
 const bar = $('windows'), status = $('status'), hint = $('hint'), menu = $('menu');
@@ -162,6 +172,7 @@ function setStatus(state, text) {
 try {
   wl = await createWland({
     container: $('desktop'),
+    keymap: await keymap(),
     onWindowsChange: renderWindows,
     onEvent(ev) {
       switch (ev.type) {

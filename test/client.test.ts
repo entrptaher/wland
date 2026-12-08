@@ -10,6 +10,10 @@ import { createInput, type PointerGrab } from '../lib/input.ts';
 import { createWindowManager, type WindowManagerOptions } from '../lib/wm.ts';
 import { createWland, type ViewWindow, type Wland } from '../lib/client.ts';
 import type { Engine, Link, LinkCallbacks, Role } from '../lib/engine.ts';
+import { layoutKeymap } from '../lib/keymaps.ts';
+import { parseKeymap } from '../lib/keymap.ts';
+
+const usKeymap = parseKeymap(layoutKeymap('us'));
 
 const wasm = await readFile(new URL('../lib/wland.wasm', import.meta.url));
 
@@ -853,6 +857,7 @@ function wmRig(dom: ReturnType<typeof installFakeDom>,
   const positions: unknown[][] = [];
   const engine = new Proxy({} as Engine, {
     get: (_, name) => name === 'touchBound' ? (conn: number) => !!touchBound?.(conn)
+      : name === 'keymap' ? () => usKeymap
       : (...args: unknown[]) => { (name === 'setWindowPosition' ? positions : calls).push([name, ...args]); },
   });
   const input = createInput({ engine, view, container, autoFocus });

@@ -845,6 +845,50 @@ test "session: set_window_position constrains the app's popups to the output (fl
     try std.testing.expectEqual(@as(i32, 51), try popupX(c, try openPopup(&rig, c, w, 50, 20)));
 }
 
+test "session: set_keymap — the viewer's keymap reaches the app's keyboard (init's 4th word: one follows, no round trip through the built-in); a next viewer without one puts the built-in back" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.start(gpa);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const keyboard = c.newId();
+    try c.send(w.seat, comptime op("wl_seat", .request, "get_keyboard"), &.{.{ .new_id = keyboard }});
+    const keymap_ev = comptime op("wl_keyboard", .event, "keymap");
+    const Kc = struct { c: *Client, k: u32, n: usize };
+    const keymaps = struct {
+        fn pred(x: Kc) bool {
+            return x.c.count(x.k, keymap_ev) >= x.n;
+        }
+    }.pred;
+    try rig.until(Kc{ .c = c, .k = keyboard, .n = 1 }, keymaps);
+    const size = struct {
+        fn of(cl: *Client, k: u32) u32 {
+            return std.mem.readInt(u32, cl.last(k, keymap_ev).?.body[4..8], .little); // format, (fd), size
+        }
+    }.of;
+    const builtin: u32 = core.compositor.keymap_text.len + 1;
+    try std.testing.expectEqual(builtin, size(c, keyboard));
+
+    const text = "xkb_keymap { xkb_keycodes { <RALT> = 108; }; xkb_symbols { key <RALT> { [ ISO_Level3_Shift ] }; }; };";
+    const a = try rig.viewer();
+    try a.call(.init, &(le(1) ++ le(120) ++ le(0) ++ le(1)));
+    try a.call(.set_keymap, &(le(text.len) ++ text.* ++ le(4) ++ le(100 | 128 << 16)));
+    try rig.synced(a);
+    try rig.until(Kc{ .c = c, .k = keyboard, .n = 2 }, keymaps);
+    try std.testing.expectEqual(@as(u32, text.len + 1), size(c, keyboard));
+    try rig.roundtrip(c);
+    try std.testing.expectEqual(@as(usize, 2), c.count(keyboard, keymap_ev)); // the built-in was not sent between
+    a.close();
+
+    // a viewer with no keymap (one before set_keymap): the built-in again
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    try rig.until(Kc{ .c = c, .k = keyboard, .n = 3 }, keymaps);
+    try std.testing.expectEqual(builtin, size(c, keyboard));
+}
+
 test "session: touch — touch_bound when the app gets a wl_touch, the touch CALLs reach it, a viewer that goes cancels its points, the next one's replay says the app has one" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;

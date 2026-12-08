@@ -7,6 +7,7 @@
 // types below are the contract.
 
 import { ROLE_POPUP, ROLE_TOPLEVEL, type Engine, type Event as WlandEvent } from './engine.ts';
+import { EVDEV } from './keymap.ts';
 import type { View } from './view.ts';
 
 export interface InputOptions {
@@ -187,26 +188,6 @@ export interface Input {
   dispose(): void;
 }
 
-// KeyboardEvent.code → linux evdev keycode
-const EVDEV: Record<string, number | undefined> = {
-  Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7, Digit7: 8,
-  Digit8: 9, Digit9: 10, Digit0: 11, Minus: 12, Equal: 13, Backspace: 14, Tab: 15,
-  KeyQ: 16, KeyW: 17, KeyE: 18, KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22, KeyI: 23, KeyO: 24,
-  KeyP: 25, BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29, KeyA: 30,
-  KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34, KeyH: 35, KeyJ: 36, KeyK: 37, KeyL: 38,
-  Semicolon: 39, Quote: 40, Backquote: 41, ShiftLeft: 42, Backslash: 43, KeyZ: 44,
-  KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48, KeyN: 49, KeyM: 50, Comma: 51, Period: 52,
-  Slash: 53, ShiftRight: 54, NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58,
-  F1: 59, F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68,
-  F11: 87, F12: 88, ControlRight: 97, AltRight: 100, Home: 102, ArrowUp: 103,
-  PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108,
-  PageDown: 109, Insert: 110, Delete: 111, MetaLeft: 125, MetaRight: 126,
-  // the keypad and the rest of a full keyboard (all in the core's keymap)
-  NumLock: 69, ScrollLock: 70, Numpad7: 71, Numpad8: 72, Numpad9: 73, NumpadSubtract: 74,
-  Numpad4: 75, Numpad5: 76, Numpad6: 77, NumpadAdd: 78, Numpad1: 79, Numpad2: 80,
-  Numpad3: 81, Numpad0: 82, NumpadDecimal: 83, IntlBackslash: 86, NumpadEnter: 96,
-  NumpadDivide: 98, PrintScreen: 99, NumpadEqual: 117, Pause: 119, ContextMenu: 127,
-};
 const BTN: Record<number, number | undefined> = { 0: 0x110, 1: 0x112, 2: 0x111 }; // left, middle, right
 // the keypad keys NumLock turns from navigation into digits
 const NUMLOCK_KEYS = new Set(['Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5', 'Numpad6',
@@ -237,28 +218,6 @@ const PASTE_WAIT_MS = 300;
 const KEY_CTRL = 29, KEY_SHIFT = 42, KEY_META_LEFT = 125, KEY_META_RIGHT = 126;
 const isMeta = (code: number) => code === KEY_META_LEFT || code === KEY_META_RIGHT;
 const isShift = (code: number) => code === KEY_SHIFT || code === 54;
-// a digit or symbol → [evdev code, shifted] on the US layout (the core's
-// keymap). Letters are left out: Caps Lock decides their level too.
-const US_LEVEL = new Map<string, [number, boolean]>();
-{
-  const plain = '1234567890-=[];\'`\\,./', shifted = '!@#$%^&*()_+{}:"~|<>?';
-  const codes = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 26, 27, 39, 40, 41, 43, 51, 52, 53];
-  codes.forEach((code, i) => {
-    US_LEVEL.set(plain[i], [code, false]);
-    US_LEVEL.set(shifted[i], [code, true]);
-  });
-}
-const US_LETTERS = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44]; // a…z
-/** A character as a key on the US layout: [evdev code, shifted], letters
- *  at the level that types them with Caps Lock as it is; null if it has none. */
-function usKey(ch: string, capsLock: boolean): [number, boolean] | null {
-  if (ch === ' ') return [57, false];
-  const level = US_LEVEL.get(ch);
-  if (level) return level;
-  if (!/^[a-zA-Z]$/.test(ch)) return null;
-  const upper = ch <= 'Z';
-  return [US_LETTERS[ch.toLowerCase().charCodeAt(0) - 97], upper !== capsLock];
-}
 // modifiers and locks (their releases do arrive under Cmd on macOS)
 const MODIFIERS = new Set([42, 54, 29, 97, 56, 100, 125, 126, 58, 69]);
 
@@ -525,27 +484,39 @@ export function createInput(options: InputOptions): Input {
   }
 
   // The character the browser says a key typed, when the Shift keys the app
-  // has down would make that key type another one. On-screen keyboards
-  // (Android) send "!" as Digit1 with no Shift press before it, sometimes
-  // with no code at all (then its US key, whatever the level); a non-US
-  // layout's Shift+Digit1 can type "1". The
-  // app gets the key at the browser's level, sent whole at the press like
-  // appleChord (no release depends on the keyup): Shift down and up around
-  // it, or the held Shift keys up and down again around it.
-  function levelKey(ev: KeyboardEvent, code: number | undefined): [number, boolean] | null {
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return null;
-    const level = US_LEVEL.get(ev.key);
-    if (!level) return null;
-    if (code === undefined) return level; // no code: its character is all there is
-    return code === level[0] && level[1] !== [...pressed].some(isShift) ? level : null;
+  // has down would make that key type another one on the app's keymap
+  // (engine.keymap()). On-screen keyboards (Android) send "!" as Digit1
+  // with no Shift press before it, sometimes with no code at all (then the
+  // keymap's key for it, whatever the level); a layout whose Shift+Digit1
+  // types "1" has its own keymap say so. Only levels 1–2 of keys Caps Lock
+  // leaves alone (not letters), with no AltGr held: the app gets the key at
+  // the browser's level, sent whole at the press like appleChord (no
+  // release depends on the keyup): Shift down and up around it, or the
+  // held Shift keys up and down again around it.
+  function levelKey(ev: KeyboardEvent, code: number | undefined): { code: number; level: number } | null {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || typeof ev.key !== 'string') return null;
+    const km = engine.keymap();
+    if (km.level3 && pressed.has(km.level3)) return null;
+    const keys = km.keys(ev.key).filter((k) => k.level < 2 && !k.caps);
+    if (!keys.length) return null;
+    if (code === undefined) return keys[0]; // no code: its character is all there is
+    const k = keys.find((k) => k.code === code);
+    return k && (k.level === 1) !== [...pressed].some(isShift) ? k : null;
   }
-  function levelChord(conn: number, code: number, shift: boolean) {
+  // `code` at `level` (0–3: Shift is bit 0, the keymap's AltGr bit 1), the
+  // Shift keys held let go of around it when it wants none
+  function levelChord(conn: number, code: number, level: number) {
+    const shift = (level & 1) !== 0;
+    const altgr = level & 2 ? engine.keymap().level3 : 0;
     const shifts = [...pressed].filter(isShift);
     const add = shift && !shifts.length, lift = !shift ? shifts : [];
+    const addAltgr = altgr !== 0 && !pressed.has(altgr);
     if (add) sendKey(conn, KEY_SHIFT, true);
+    if (addAltgr) sendKey(conn, altgr, true);
     for (const s of lift) unpress(conn, s);
     sendKey(conn, code, true);
     sendKey(conn, code, false);
+    if (addAltgr) sendKey(conn, altgr, false);
     if (add) sendKey(conn, KEY_SHIFT, false);
     for (const s of lift) press(conn, s);
   }
@@ -558,7 +529,7 @@ export function createInput(options: InputOptions): Input {
     const level = levelKey(ev, code);
     if (level) {
       syncLocks(ev);
-      levelChord(active.conn, level[0], level[1]);
+      levelChord(active.conn, level.code, level.level);
       ev.preventDefault();
       return;
     }
@@ -659,8 +630,8 @@ export function createInput(options: InputOptions): Input {
   // cancelled there, so the browser inserts nothing for them and no
   // beforeinput comes (no double delivery); composed text is
   // compositionend's (insertCompositionText, isComposing). An app with its
-  // text input enabled gets it as commit_string; one without gets what the
-  // US keymap can type as keys, and nothing else.
+  // text input enabled gets it as commit_string; one without gets what its
+  // keymap can type as keys (AltGr levels too), and nothing else.
   sink.addEventListener('beforeinput', (ev: InputEvent) => {
     if (ev.isComposing || ev.inputType !== 'insertText' || !ev.data) return;
     ev.preventDefault(); // nothing lands in the sink
@@ -670,9 +641,10 @@ export function createInput(options: InputOptions): Input {
       later(() => engine.textInputCommit(conn, text));
       return;
     }
+    const km = engine.keymap();
     for (const ch of text) {
-      const k = usKey(ch, locks.capsLock);
-      if (k) levelChord(conn, k[0], k[1]);
+      const k = km.key(ch, locks.capsLock);
+      if (k && (k.level < 2 || km.level3)) levelChord(conn, k.code, k.level);
     }
   });
   // what a beforeinput could not cancel (Android's IME commits) is cleared

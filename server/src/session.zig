@@ -851,7 +851,10 @@ pub const Session = struct {
             const scale_120 = try a.i32_();
             // (a viewer before decorations sends no more: client-side)
             const decorations = a.u32_() catch 0;
-            return self.attach(scale, scale_120, decorations == 1);
+            // (1: the viewer's set_keymap comes next; absent or 0: the
+            // built-in keymap — a viewer before set_keymap sends none)
+            const keymap_follows = (a.u32_() catch 0) == 1;
+            return self.attach(scale, scale_120, decorations == 1, keymap_follows);
         }
         if (!self.synced) return; // nothing before init
         switch (op) {
@@ -944,6 +947,14 @@ pub const Session = struct {
                 c.beginOwnDrag(mimes, actions) catch |err| self.logf("drag_begin: {t}", .{err});
             },
             .drag_data => c.setOwnDragData(try a.bytes()) catch |err| self.logf("drag_data: {t}", .{err}),
+            // the viewer's keymap (wasm wland_set_keymap; len 0: the
+            // built-in), until the next viewer's init
+            .set_keymap => {
+                const text = try a.bytes();
+                var buf: [core.compositor.max_key_mods]core.compositor.KeyMod = undefined;
+                const mods = core.compositor.decodeKeyMods(try a.bytes(), &buf) orelse return self.logf("set_keymap: bad modifier list", .{});
+                c.setKeymap(text, mods) catch |err| self.logf("set_keymap: {t}", .{err});
+            },
             .set_selection => {
                 const packed_entries = try a.bytes();
                 const before = self.selection_events;
@@ -974,11 +985,14 @@ pub const Session = struct {
     /// positions unknown: it sends its own), then the
     /// scene replay (STREAM.md), ending in EVENT synced. The
     /// mode is set before `synced`, so the replay carries what it made.
-    fn attach(self: *Session, scale: i32, scale_120: i32, decorations_server: bool) void {
+    fn attach(self: *Session, scale: i32, scale_120: i32, decorations_server: bool, keymap_follows: bool) void {
         const c = &self.comp;
         c.setScale(scale, scale_120);
         c.setSuspended(false);
         c.setDecorations(decorations_server);
+        // the last viewer's keymap goes, unless this one sends its own next
+        // (then apps get only that: no round trip through the built-in)
+        if (!keymap_follows) c.setKeymap("", &.{}) catch {};
         c.setBounds(0, 0, 0, 0);
         c.resetEmbedderWindows();
         self.synced = true;

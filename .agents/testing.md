@@ -121,8 +121,8 @@ preferences] button-layout='appmenu:minimize,maximize,close'`) — set for the
 session bus too: GTK reads the layout through the settings portal the bus
 activates (headless-e2e does this).
 
-`weston-simple-shm` is in `weston-demo`; `xkbcli` (keymap regen) in
-`libxkbcommon-utils`. Core dumps land as `core.<pid>` in the crashing
+`weston-simple-shm` is in `weston-demo`; `xkbcli` (keymap regen: `python3 tools/gen_keymaps.py`) in
+`libxkbcommon-utils` (`sudo dnf install libxkbcommon-utils`). Core dumps land as `core.<pid>` in the crashing
 process's CWD (gitignored); gtk4-debuginfo helps read them. This container's
 seccomp refuses AF_VSOCK (EPERM), so `--link vsock:` is only seen retrying.
 

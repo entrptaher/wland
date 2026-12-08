@@ -339,6 +339,30 @@ export fn wland_keyboard_locks_state() u32 {
     return @as(u32, @intFromBool(l.caps_lock)) | @as(u32, @intFromBool(l.num_lock)) << 1;
 }
 
+/// The keymap from now on (Compositor.setKeymap): `text` an xkb keymap
+/// (len 0: the built-in US one), `mods` its modifier keys as packed u32s
+/// (KeyMod: key | mask << 16 | lock << 24, little-endian; ignored for the
+/// built-in). Keyboards already made are sent it at once. 1 = set (or
+/// already the keymap), 0 = refused (too long, a NUL in it, a malformed
+/// modifier list); a refused keymap changes nothing. Kept until the next
+/// wland_init, which starts from the built-in.
+export fn wland_set_keymap(text_ptr: [*]const u8, text_len: usize, mods_ptr: [*]const u8, mods_len: usize) u32 {
+    defer flushOut();
+    var buf: [core.compositor.max_key_mods]core.compositor.KeyMod = undefined;
+    const mods = core.compositor.decodeKeyMods(mods_ptr[0..mods_len], &buf) orelse return 0;
+    compositor.setKeymap(text_ptr[0..text_len], mods) catch return 0;
+    return 1;
+}
+
+/// The built-in keymap's text (us.xkb) in wasm memory, for the engine's
+/// key tables: its address and its length.
+export fn wland_default_keymap_ptr() usize {
+    return @intFromPtr(core.compositor.keymap_text.ptr);
+}
+export fn wland_default_keymap_len() usize {
+    return core.compositor.keymap_text.len;
+}
+
 // zwp_text_input_v3 composition, pushed from the browser (M12). The string
 // is UTF-8 bytes JS wrote into wasm memory (wland_alloc); only an entered +
 // enabled text input is fed, so plain keystrokes (which never compose) keep

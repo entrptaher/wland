@@ -124,11 +124,12 @@ in your own page, or drive apps from a Node script.
 npm install wland
 ```
 
-The package has four entry points:
+The package has five entry points:
 
 - `wland/client` — the compositor for a web page.
 - `wland/engine` — the compositor without any DOM (Worker, Node).
 - `wland/headless` — a DOM-free desktop for scripts and tests.
+- `wland/keymaps` — built-in keyboard layouts (optional, ~19K gzipped).
 - `wland` — Node helpers to start the server and launch apps.
 
 ### Embed in a page
@@ -330,6 +331,33 @@ it would do; `dragDrop(true)` makes a drop whose bytes follow (a later
 `dragData`). `wland/headless` scripts the same: `hl.dragIn(x, y, { 'text/uri-list': url })`
 (or `hl.dragIn(x, y, {}, { files: [file] })`, with `createHeadless({ dnd: { files } })`),
 `hl.pointerMove(...)`, `await hl.drop()`.
+
+### Keyboard layout
+
+Keys reach apps by position (`KeyboardEvent.code`), and the keymap decides
+what each one types. It is US unless you pass another. Use the user's own
+layout:
+
+```js
+import { createWland } from 'wland/client';
+import { detectLayout, layoutKeymap, KEYMAP_LAYOUTS } from 'wland/keymaps';
+
+const wl = await createWland({
+  container,
+  keymap: layoutKeymap((await detectLayout()) ?? 'us'),  // 'de', 'fr', 'us(dvorak)', …
+});
+wl.engine.setKeymap(layoutKeymap('fr'));  // later: running apps switch at once
+wl.engine.setKeymap(null);                // back to US
+```
+
+`KEYMAP_LAYOUTS` lists the built-in layouts (names are xkb's: `de`,
+`de(nodeadkeys)`, `ch(fr)`, `us(intl)`…). `detectLayout()` guesses from
+`navigator.keyboard.getLayoutMap()`. Only Chromium has that; elsewhere it
+returns null, so offer a choice. Any xkb keymap text works too, in the form
+`xkbcli compile-keymap --layout … --variant …` prints. AltGr is the right
+Alt key wherever the layout has one. Dead keys work: apps compose them.
+`createHeadless({ keymap })` takes the same text, and `hl.type()` follows it.
+The page `npx wland` serves uses the browser's layout, or `?layout=de`.
 
 ### Output size and scale
 
@@ -949,7 +977,11 @@ authentication.
   and WebGL in Firefox (none headless here). WebKit reports every GPU as
   "Apple GPU", so the WebGL presenter is always picked there.
 - Apps don't survive a reload or a dropped connection.
-- The keyboard layout is fixed to US. Composed text still works.
+- One keyboard layout for every app (`keymap`), with a single group: no
+  per-app layouts and no layout switching chord. On macOS, Option types
+  what the xkb layout puts on Alt, not the Mac layout's characters (the
+  right Option key is AltGr). On Windows, AltGr arrives as Ctrl+AltGr, so
+  apps see Ctrl held too.
 - GPU apps only with `wlandr --dmabuf readback` or `virtgpu` (experimental;
   neither has run on real GPU hardware yet). Otherwise GL apps render in
   software.

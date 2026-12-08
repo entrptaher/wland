@@ -43,10 +43,12 @@
 //   the apps here as above, but not in the relay; the next link starts on
 //   the local core again until its FEATUREs say otherwise.
 
+import { parseKeymap, type KeymapInfo } from './keymap.ts';
 import { createRemoteCore, FRAME_CALL, FRAME_EVENT, FRAME_SURFACE, SURFACE_LEN, type CoreExports, type CoreImports } from './remote-core.ts';
 
 export { createWsLink } from './link-ws.ts';
 export { createStreamLink } from './link-stream.ts';
+export { EVDEV, parseKeymap, type KeyLevel, type KeymapInfo } from './keymap.ts';
 export type { ByteStream, StreamSource } from './link-stream.ts';
 
 // --- the contract ---------------------------------------------------------
@@ -176,6 +178,15 @@ export interface EngineOptions {
    *  attach carries it: toplevels of running apps whose mode it changes are
    *  answered again. A relay that predates it keeps 'client'. */
   decorations?: 'client' | 'server';
+  /** The keyboard layout apps are sent: an xkb keymap's text (the compiled
+   *  form `xkbcli compile-keymap` prints; `wland/keymaps` layoutKeymap()
+   *  has the built-in layouts). Default: the core's US keymap. Keys are
+   *  always physical (KeyboardEvent.code → evdev): the keymap decides what
+   *  each types, so it should be the user's own layout. Its modifier keys
+   *  (AltGr where the layout has it) are read from it. Throws (createEngine
+   *  rejects) for a text with no xkb_keycodes or xkb_symbols section, over
+   *  1 MiB, or with a NUL in it. Engine.setKeymap changes it later. */
+  keymap?: string;
 }
 
 // --- buffer handles (STREAM.md v2: HANDLE_OPEN / HANDLE_CLOSE / COMMIT / ACK)
@@ -516,6 +527,18 @@ export interface Engine {
    *  link reopen (a call while the link is closed wins). Until called
    *  NumLock is on and Caps Lock off. */
   keyboardLocks(capsLock: boolean, numLock: boolean): void;
+  /** Switch the keyboard layout (EngineOptions.keymap): an xkb keymap's
+   *  text, or null for the core's US one. Every app's keyboards get it at
+   *  once (wl_keyboard.keymap, then the modifiers again to a focused app),
+   *  and so does every link opened later; the same keymap again sends
+   *  nothing. Throws (and changes nothing) for a text EngineOptions.keymap
+   *  would refuse. On a session link the relay's compositor takes it for
+   *  every app: the next viewer sends its own. */
+  setKeymap(keymap: string | null): void;
+  /** The keymap in effect as the engine reads it (KeymapInfo): which key
+   *  and level type a character, its modifier keys, its AltGr key — what
+   *  the input module and headless type() go by. */
+  keymap(): KeymapInfo;
   /** The browser locked its pointer for the lock a 'pointer-lock' event
    *  asked for (pointerlockchange to that surface's element): the app is
    *  told `locked`. Report only grants of the lock asked for last. */
@@ -1168,6 +1191,16 @@ type ImageRef = { gpu: GpuRef; external?: undefined } | { external: ExternalRef;
 /** A pending motion: the newest position, the relative parts summed. */
 interface Motion { conn: number; time: number; x: number; y: number; dx: number; dy: number; dxu: number; dyu: number; utime: number }
 
+const MAX_KEYMAP = 1 << 20; // core/src/compositor.zig max_keymap_len
+
+// a keymap text the core takes, read (parseKeymap throws for one it can't)
+function checkKeymap(text: string): KeymapInfo {
+  if (typeof text !== 'string') throw new TypeError('wland: keymap must be a string');
+  if (text.includes('\0')) throw new Error('wland: keymap has a NUL in it');
+  if (new TextEncoder().encode(text).length > MAX_KEYMAP) throw new Error('wland: keymap over 1 MiB');
+  return parseKeymap(text);
+}
+
 export async function createEngine(options: EngineOptions): Promise<Engine> {
   const { link, onEvent } = options;
   if (!link) throw new Error('createEngine: options.link is required');
@@ -1208,6 +1241,10 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   // bit 1 NumLock): the embedder's last keyboardLocks, or the core's state
   // as the last link closed (the lock keys toggle it there); -1 none
   let locks = -1;
+  // the embedder's keymap (EngineOptions.keymap, setKeymap; null: the
+  // core's built-in), and the built-in's reading once asked for
+  let keymap: KeymapInfo | null = options.keymap != null ? checkKeymap(options.keymap) : null;
+  let builtinKeymap: KeymapInfo | null = null;
   let live = false; // link open and compositor initialised
   let disposed = false;
   const conns = new Set<number>(); // app conns the core holds (CONN_OPEN seen, not yet closed)
@@ -1464,7 +1501,9 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     });
     bridge = true; // a session relay bridges the clipboard (its core does)
     extBuffers = false; // and never offers external buffers
-    run(ex.wland_init, output.scale, output.scale120, decorations);
+    // (a keymap of its own: init says one follows, else the relay's core
+    // goes back to the built-in)
+    run(ex.wland_init, output.scale, output.scale120, decorations, keymap ? 1 : 0);
     // virtgpu only: the session profile has no external buffers (and a
     // session relay reads the word as one flag)
     run(ex.wland_set_gpu_source, gpuMask & 1);
@@ -1472,6 +1511,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     if (bounds.some((v) => v > 0)) run(ex.wland_set_bounds, bounds[0], bounds[1], bounds[2], bounds[3]);
     if (output.suspended) run(ex.wland_set_suspended, 1);
     if (locks >= 0) run(ex.wland_keyboard_locks, locks);
+    if (keymap) applyKeymap();
   }
 
   // one reusable region of wasm memory for bytes JS hands the core (frame
@@ -2088,6 +2128,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
       if (bounds.some((v) => v > 0)) run(ex.wland_set_bounds, bounds[0], bounds[1], bounds[2], bounds[3]);
       if (output.suspended) run(ex.wland_set_suspended, 1);
       if (locks >= 0) run(ex.wland_keyboard_locks, locks);
+      if (keymap) applyKeymap(); // (wland_init starts from the built-in)
       emit({ type: 'open' });
     },
     onMessage(data) {
@@ -2141,6 +2182,15 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   }
   // (no engine call: safe while a commit's pixels are being read)
   const bridged = (): boolean | null => (live ? bridge : null);
+
+  // the keymap to the core (the built-in: an empty text)
+  function applyKeymap(): boolean {
+    let ok = 0;
+    const text = keymap ? enc.encode(keymap.text) : new Uint8Array(0);
+    const mods = keymap ? new Uint8Array(keymap.mods.buffer, keymap.mods.byteOffset, keymap.mods.byteLength) : new Uint8Array(0);
+    run(() => inWasm(text, (tp, tl) => inWasm(mods, (mp, ml) => { ok = ex.wland_set_keymap(tp, tl, mp, ml); })));
+    return ok === 1;
+  }
 
   // the closing link's compositor's lock state (keyboardLocks, then any
   // Caps Lock / NumLock presses) is what the next one starts from
@@ -2267,6 +2317,20 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     keyboardLocks(capsLock, numLock) {
       locks = (capsLock ? 1 : 0) | (numLock ? 2 : 0);
       if (live) run(ex.wland_keyboard_locks, locks);
+    },
+    setKeymap(text) {
+      const next = text == null ? null : checkKeymap(text);
+      if (next?.text === keymap?.text) return;
+      keymap = next;
+      if (live && !applyKeymap()) log('wland_set_keymap refused the keymap');
+    },
+    keymap() {
+      if (keymap) return keymap;
+      if (!builtinKeymap) {
+        const ptr = real.wland_default_keymap_ptr() >>> 0, len = real.wland_default_keymap_len() >>> 0;
+        builtinKeymap = parseKeymap(dec.decode(new Uint8Array(real.memory.buffer, ptr, len)));
+      }
+      return builtinKeymap;
     },
     textInputPreedit: call((conn, text) => withUtf8(text, (ptr, len) =>
       ex.wland_text_input_preedit(conn, ptr, len, len, len))),

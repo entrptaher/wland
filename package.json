@@ -22,6 +22,7 @@
     "./client": "./dist/client.mjs",
     "./engine": "./dist/engine.mjs",
     "./headless": "./dist/headless.mjs",
+    "./keymaps": "./dist/keymaps.mjs",
     "./wland.wasm": "./dist/wland.wasm",
     "./package.json": "./package.json"
   },

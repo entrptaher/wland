@@ -32,6 +32,7 @@ import {
   type StreamSource,
 } from './engine.ts';
 import { swizzleRect } from './present.ts';
+import { EVDEV } from './keymap.ts';
 import { dropPlan, finishDrop, type DropFilesHook, type DropPlan } from './dnd.ts';
 
 export type * from './engine.ts';
@@ -67,6 +68,10 @@ export interface HeadlessOptions {
    *  that ask through xdg-decoration are configured server_side and their
    *  HeadlessWindow says `decorated`; the scene draws no frame either way). */
   decorations?: 'client' | 'server';
+  /** EngineOptions.keymap: the keyboard layout apps are sent, as xkb text
+   *  (`wland/keymaps` layoutKeymap('de')); type() follows it. Default US.
+   *  engine.setKeymap changes it later. */
+  keymap?: string;
   /** EngineOptions.wasm (default: wland.wasm next to the engine module). */
   wasm?: string | URL | BufferSource | WebAssembly.Module;
   /** Output size in logical px (what maximize and fullscreen fill).
@@ -325,9 +330,11 @@ export interface Headless {
   /** Press the keys in order, release them in reverse: press('ControlLeft',
    *  'KeyC') is a chord. */
   press(...keys: Key[]): void;
-  /** Type text on a US layout (shift handled). A character with no key goes
-   *  through text-input when the focused app has it enabled; otherwise
-   *  type throws before sending anything. */
+  /** Type text as keys on the keymap in effect (engine.keymap():
+   *  HeadlessOptions.keymap, US by default), Shift and AltGr levels
+   *  handled, Caps Lock taken as off. A character no key types goes through
+   *  text-input when the focused app has it enabled; otherwise type throws
+   *  before sending anything. */
   type(text: string): void;
 
   /** Pointer at (x, y), output logical px: enter/leave as the surface under
@@ -452,46 +459,12 @@ export interface Headless {
 }
 
 const KEY_ESC = 1, KEY_SHIFT = 42;
-const KEY_ALT = new Set([56, 100]), KEY_OTHER_MODS = new Set([29, 97, 42, 54, 125, 126]); // ctrl, shift, meta
+const MOD_ALT = 8, MOD_OTHERS = 1 | 4 | 64; // the keymap's Mod1; Shift, Control, Mod4
 const KEY_F9 = 67, KEY_F10 = 68, KEY_F11 = 87;
 const BUTTONS: Record<string, number | undefined> = { left: 0x110, right: 0x111, middle: 0x112 };
 
-// KeyboardEvent.code → linux evdev keycode (input.ts's table)
-const EVDEV: Record<string, number | undefined> = {
-  Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7, Digit7: 8,
-  Digit8: 9, Digit9: 10, Digit0: 11, Minus: 12, Equal: 13, Backspace: 14, Tab: 15,
-  KeyQ: 16, KeyW: 17, KeyE: 18, KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22, KeyI: 23, KeyO: 24,
-  KeyP: 25, BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29, KeyA: 30,
-  KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34, KeyH: 35, KeyJ: 36, KeyK: 37, KeyL: 38,
-  Semicolon: 39, Quote: 40, Backquote: 41, ShiftLeft: 42, Backslash: 43, KeyZ: 44,
-  KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48, KeyN: 49, KeyM: 50, Comma: 51, Period: 52,
-  Slash: 53, ShiftRight: 54, NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58,
-  F1: 59, F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68,
-  F11: 87, F12: 88, ControlRight: 97, AltRight: 100, Home: 102, ArrowUp: 103,
-  PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108,
-  PageDown: 109, Insert: 110, Delete: 111, MetaLeft: 125, MetaRight: 126,
-  // the keypad and the rest of a full keyboard (all in the core's keymap)
-  NumLock: 69, ScrollLock: 70, Numpad7: 71, Numpad8: 72, Numpad9: 73, NumpadSubtract: 74,
-  Numpad4: 75, Numpad5: 76, Numpad6: 77, NumpadAdd: 78, Numpad1: 79, Numpad2: 80,
-  Numpad3: 81, Numpad0: 82, NumpadDecimal: 83, IntlBackslash: 86, NumpadEnter: 96,
-  NumpadDivide: 98, PrintScreen: 99, NumpadEqual: 117, Pause: 119, ContextMenu: 127,
-};
-
-// character → [evdev code, shift] on the US layout (the core's canned keymap)
-const CHARS = new Map<string, [number, boolean]>();
-{
-  const plain = '1234567890-=qwertyuiop[]asdfghjkl;\'`\\zxcvbnm,./';
-  const shifted = '!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:"~|ZXCVBNM<>?';
-  const codes = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53];
-  codes.forEach((code, i) => {
-    CHARS.set(plain[i], [code, false]);
-    CHARS.set(shifted[i], [code, true]);
-  });
-  CHARS.set(' ', [57, false]);
-  CHARS.set('\n', [28, false]);
-  CHARS.set('\t', [15, false]);
-}
+// characters that are keys, not text, on every keymap
+const CONTROL_CHARS = new Map<string, number>([['\n', 28], ['\t', 15]]);
 
 const keyOf = (conn: number, surface: number) => `c${conn}s${surface}`;
 const refKey = (ref: WindowRef) => (typeof ref === 'string' ? ref : keyOf(ref.conn, ref.surface));
@@ -1136,14 +1109,22 @@ export async function createHeadless(options: HeadlessOptions): Promise<Headless
     return code;
   };
 
+  // the modifiers the held keys set on the keymap
+  function heldMods(): number {
+    let mask = 0;
+    for (const m of engine.keymap().mods) if (!(m >> 24 & 1) && keysHeld.has(m & 0xffff)) mask |= m >> 16 & 0xff;
+    return mask;
+  }
+
   function keyDown(k: Key) {
     const code = evdev(k);
     if (dnd && code === KEY_ESC) { engine.dragCancel(); return; }
     if (pageDrag && code === KEY_ESC) { cancelPageDrag(); return; }
     if (lock && lock.locked && code === KEY_ESC) { escHeld = true; breakLock(); return; }
     // the window bindings (wm.ts): Alt and no other modifier
+    // (the keymap's: AltRight is AltGr, not Alt, where the layout has one)
     const win = shortcuts && (code === KEY_F9 || code === KEY_F10 || code === KEY_F11) &&
-      [...keysHeld].some((c) => KEY_ALT.has(c)) && ![...keysHeld].some((c) => KEY_OTHER_MODS.has(c)) ? focusedWin() : undefined;
+      (heldMods() & MOD_ALT) !== 0 && (heldMods() & MOD_OTHERS) === 0 ? focusedWin() : undefined;
     if (win) {
       swallowed.add(code);
       if (code === KEY_F11) engine.setFullscreen(win.conn, win.surface, !win.fullscreen);
@@ -1469,6 +1450,7 @@ export async function createHeadless(options: HeadlessOptions): Promise<Headless
     buffers: options.buffers,
     gpu: options.gpu,
     decorations: options.decorations,
+    keymap: options.keymap,
     onEvent(ev) {
       // the scene first: it copies a commit's pixels, which may die at the
       // first engine call; the embedder next, while they are still valid;
@@ -1601,18 +1583,27 @@ export async function createHeadless(options: HeadlessOptions): Promise<Headless
     type(text) {
       const chars = [...text];
       const conn = active ? active.conn : 0;
-      const missing = chars.find((ch) => !CHARS.has(ch));
+      const km = engine.keymap();
+      const keyFor = (ch: string) => {
+        const c = CONTROL_CHARS.get(ch);
+        if (c !== undefined) return { code: c, level: 0 };
+        const k = km.key(ch, false);
+        return k && (k.level < 2 || km.level3) ? k : null;
+      };
+      const missing = chars.find((ch) => !keyFor(ch));
       if (missing !== undefined && !textInput.has(conn)) {
-        throw new Error(`headless: no US-layout key for ${JSON.stringify(missing)} and no text-input enabled`);
+        throw new Error(`headless: no key types ${JSON.stringify(missing)} on the keymap and no text-input enabled`);
       }
       for (const ch of chars) {
         if (!active) return; // focus died mid-way (an event handler)
-        const k = CHARS.get(ch);
+        const k = keyFor(ch);
         if (!k) { engine.textInputCommit(active.conn, ch); continue; }
-        if (k[1]) keyDown(KEY_SHIFT);
-        keyDown(k[0]);
-        keyUp(k[0]);
-        if (k[1]) keyUp(KEY_SHIFT);
+        if (k.level & 1) keyDown(KEY_SHIFT);
+        if (k.level & 2) keyDown(km.level3);
+        keyDown(k.code);
+        keyUp(k.code);
+        if (k.level & 2) keyUp(km.level3);
+        if (k.level & 1) keyUp(KEY_SHIFT);
       }
     },
 

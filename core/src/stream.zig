@@ -847,6 +847,7 @@ pub const CallOp = enum(u16) {
     touch_cancel = 38,
     drag_begin = 39,
     drag_data = 40,
+    set_keymap = 41,
     _,
 };
 

@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { layoutKeymap } from '../lib/keymaps.ts';
 import { createEngine, DND_COPY, DND_MOVE, EDGE_LEFT, EDGE_TOP, type Link, type LinkCallbacks } from '../lib/engine.ts';
 
 const wasm = await readFile(new URL('../lib/wland.wasm', import.meta.url));
@@ -718,6 +719,72 @@ test('lock modifiers through the engine: NumLock (Mod2) locked from the start, k
   mapped();
   engine.keyboardEnter(CONN, 6);
   assert.deepEqual(mods(), [[0, 0, CAPS | NUM, 0]]);
+});
+
+test('keymap through the engine: EngineOptions.keymap is what a keyboard is sent (FDMSG keymap), setKeymap re-sends it to bound keyboards at once and a link reopened keeps it; AltRight is the layout\'s AltGr (Mod5); null goes back to US; a malformed text throws', async () => {
+  const link = scriptedLink();
+  const de = layoutKeymap('de');
+  const engine = await createEngine({ wasm, link, onEvent: () => {}, keymap: de });
+  engine.start();
+  const KB = 11, MODIFIERS = 4, MOD1 = 1 << 3, MOD5 = 1 << 7;
+  const keymaps = () => engineOut(link.sent).fdmsgs.filter((f) => f.kind === 2).map((f) => new TextDecoder().decode(f.aux));
+  const mapped = () => {
+    link.sent.length = 0;
+    link.cb!.onMessage(pack(connOpen(CONN), wireFrame(CONN, msg(1, 1, 2))));
+    const g = globals(link.sent, 2);
+    link.sent.length = 0;
+    link.cb!.onMessage(pack(wireFrame(CONN, new Uint8Array([
+      ...msg(2, 0, g.wl_compositor.name, 'wl_compositor', 4, 4),
+      ...msg(2, 0, g.xdg_wm_base.name, 'xdg_wm_base', g.xdg_wm_base.version, 5),
+      ...msg(2, 0, g.wl_seat.name, 'wl_seat', 5, 9),
+      ...msg(4, 0, 6), ...msg(5, 2, 7, 6), ...msg(7, 1, 8), ...msg(9, 1, KB),
+    ]))));
+  };
+  // the depressed word of each wl_keyboard.modifiers sent (FDMSGs between them)
+  const mods = () => engineOut(link.sent.splice(0)).wire.filter((e) => e[0] === CONN && e[1] === KB && e[2] === MODIFIERS).map((e) => e[4]);
+
+  link.cb!.onOpen();
+  mapped();
+  assert.deepEqual(keymaps(), [de]);
+  assert.equal(engine.keymap().text, de);
+  assert.deepEqual(engine.keymap().keys('@').map((k) => [k.code, k.level]), [[16, 2]]);
+  engine.keyboardEnter(CONN, 6);
+  link.sent.length = 0;
+  engine.key(CONN, 1, 100, true); // AltGr
+  assert.deepEqual(mods(), [MOD5]);
+  engine.key(CONN, 2, 100, false);
+  assert.deepEqual(mods(), [0]);
+
+  // at runtime: the bound keyboard gets French, then the modifiers again
+  const fr = layoutKeymap('fr');
+  engine.setKeymap(fr);
+  assert.deepEqual(keymaps(), [fr]);
+  assert.deepEqual(mods(), [0]);
+  engine.setKeymap(fr); // the same: nothing
+  assert.deepEqual(link.sent, []);
+  // a new link: its keyboards get French from the start
+  link.cb!.onClose({ takenOver: false });
+  link.cb!.onOpen();
+  mapped();
+  assert.deepEqual(keymaps(), [fr]);
+  // back to the core's own: AltRight is Alt there
+  engine.keyboardEnter(CONN, 6);
+  link.sent.length = 0;
+  engine.setKeymap(null);
+  const us = keymaps();
+  assert.equal(us.length, 1);
+  assert.match(us[0], /pc_us_inet/);
+  assert.equal(engine.keymap().text, us[0]);
+  link.sent.length = 0;
+  engine.key(CONN, 3, 100, true);
+  assert.deepEqual(mods(), [MOD1]);
+  assert.ok(engine.keymap().keys('@').some((k) => k.code === 3 && k.level === 1));
+  // refused before anything is sent
+  assert.throws(() => engine.setKeymap('not a keymap'), /no xkb_keycodes/);
+  assert.throws(() => engine.setKeymap(fr + '\0'), /NUL/);
+  assert.deepEqual(link.sent, []);
+  await assert.rejects(createEngine({ wasm, link: scriptedLink(), onEvent: () => {}, keymap: 'xkb_keymap {}' }), /no xkb_keycodes/);
+  engine.dispose();
 });
 
 // WIRE events and PRESENTED frames of the engine's output, in order: WIRE

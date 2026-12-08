@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32, inflateSync } from 'node:zlib';
 import { createHeadless, DND_COPY, EDGE_LEFT, encodePNG, TEXT_MIMES, type Headless, type HeadlessOptions } from '../lib/headless.ts';
+import { layoutKeymap } from '../lib/keymaps.ts';
 import { stackOrder, type BufferHandle, type Engine, type Event, type HandleSource, type Link, type LinkCallbacks } from '../lib/engine.ts';
 
 // --- STREAM frames + wayland wire ------------------------------------------
@@ -1502,11 +1503,36 @@ test('keyboard: type() on a US layout with shift, press() chords, nothing sent f
   assert.equal(keys(calls), '+30 -30 +42 +48 -48 -42 +42 +2 -2 -42 +28 -28');
   assert.ok(calls.every((c) => c[1] === 2), 'to the focused window');
   calls.length = 0;
-  assert.throws(() => hl.type('xé'), /no US-layout key/);
+  assert.throws(() => hl.type('xé'), /no key types/);
   assert.deepEqual(calls, []);
   hl.press('ControlLeft', 'KeyC');
   assert.equal(keys(calls), '+29 +46 -46 -29');
   assert.throws(() => hl.press('NoSuchKey'), /unknown key/);
+  hl.dispose();
+});
+
+test('keyboard: type() follows HeadlessOptions.keymap (German: QWERTZ, Shift digits, AltGr levels, ä its own key); engine.setKeymap switches it; Alt+F10 is AltLeft, AltGr is not Alt there', async () => {
+  const ctx = await setup({ keymap: layoutKeymap('de') });
+  const { hl, calls } = ctx;
+  desk(ctx, { popup: false });
+  const keys = (cs: Call[]) => cs.filter((c) => c[0] === 'key').map((c) => `${c[3] ? '+' : '-'}${c[2]}`).join(' ');
+  calls.length = 0;
+  hl.type('zY!@€ä');
+  assert.equal(keys(calls), '+21 -21 +42 +44 -44 -42 +42 +2 -2 -42 +100 +16 -16 -100 +100 +18 -18 -100 +40 -40');
+  calls.length = 0;
+  assert.throws(() => hl.type('é'), /no key types "é"/, 'a dead-key sequence is not typed as keys');
+  // the window bindings: AltGr+F10 is a key for the app, AltLeft+F10 maximizes
+  hl.press('AltRight', 'F10');
+  assert.equal(keys(calls), '+100 +68 -68 -100');
+  assert.ok(!calls.some((c) => c[0] === 'setMaximized'));
+  calls.length = 0;
+  hl.press('AltLeft', 'F10');
+  assert.ok(calls.some((c) => c[0] === 'setMaximized'));
+  // back to US at runtime: type() goes with it
+  hl.engine.setKeymap(null);
+  calls.length = 0;
+  hl.type('z@');
+  assert.equal(keys(calls), '+44 -44 +42 +3 -3 -42');
   hl.dispose();
 });
 
