@@ -667,6 +667,14 @@ with it. New findings go in the matching section.
 - text-input-v3: an enter resets all state (client re-sends enable + commit);
   enable/disable/cursor rect are pending until `commit`; `done` echoes the
   commit count, not `conn.serial`.
+- input-method-v2 (`InputMethod`): its `commit(serial)` is applied whatever
+  the serial (spec: "proceed as normal"; a mismatch is only logged), and the
+  done it sends the text input carries the TEXT INPUT's commit count. A text
+  input shows one preedit and each done replaces it, so two sources (the
+  page's composition, the input method) can't both hold one: the latest
+  wins and a source's cleanup clears only its own (`Conn.ti_preedit_im`, a
+  bare done). Strings in both protocols run to 4000 bytes (`max_text_len`):
+  sendEvent's buffer is 4096 for that — a 1024 one cut dictated text.
 - Protocol errors are raised only where the spec demands (invalid cursor shape,
   viewport errors); stale serials are ignored, not errors.
 - attach dx/dy and `wl_surface.offset` are pending state latched by commit

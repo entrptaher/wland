@@ -16,6 +16,9 @@
 //! text into the line, Ctrl+Shift+C copies — foot copies the mouse
 //! selection; this copies the last output line (no mouse selection here).
 //! Buffer scale follows wl_surface.preferred_buffer_scale.
+//! IME as foot has it (zwp_text_input_v3): enabled while focused (content
+//! purpose terminal); a done's commit string goes into the line, its
+//! preedit is shown after it, delete_surrounding_text is ignored.
 //! Extra arguments (foot's `bash --norc …`) are ignored.
 
 const std = @import("std");
@@ -70,6 +73,11 @@ const Ctx = struct {
     source: u32 = 0,
     copied: []const u8 = "",
     key_serial: u32 = 0,
+    // text input: the object, the preedit shown, what the next done applies
+    text_input: u32 = 0,
+    preedit: []const u8 = "",
+    ti_preedit: ?[]const u8 = null,
+    ti_commit: ?[]const u8 = null,
 
     pub fn onEvent(ctx: *Ctx, ev: wl.Event) void {
         if (ctx.app.handle(ev)) return;
@@ -100,6 +108,7 @@ const Ctx = struct {
             if (ev.id == ctx.source) ctx.source = 0;
             return;
         }
+        if (ev.id == ctx.text_input and ctx.text_input != 0) return ctx.textInput(ev);
         if (!ctx.ready) return;
         if (ev.is("wl_keyboard", "key")) {
             ctx.key_serial = ev.uint(0);
@@ -163,6 +172,32 @@ const Ctx = struct {
             else => ctx.input.append(ctx.gpa, ch) catch {},
         }
         ctx.changed();
+    }
+
+    /// zwp_text_input_v3, as foot: enabled on enter (purpose terminal),
+    /// disabled on leave; done applies the commit string and the preedit.
+    fn textInput(ctx: *Ctx, ev: wl.Event) void {
+        const c = ctx.app.c;
+        if (ev.is("zwp_text_input_v3", "enter")) {
+            c.send(ctx.text_input, "zwp_text_input_v3", "enable", &.{});
+            c.send(ctx.text_input, "zwp_text_input_v3", "set_content_type", &.{ .{ .uint = 0 }, .{ .uint = 13 } });
+            c.send(ctx.text_input, "zwp_text_input_v3", "commit", &.{});
+        } else if (ev.is("zwp_text_input_v3", "leave")) {
+            c.send(ctx.text_input, "zwp_text_input_v3", "disable", &.{});
+            c.send(ctx.text_input, "zwp_text_input_v3", "commit", &.{});
+            ctx.preedit = "";
+            ctx.changed();
+        } else if (ev.is("zwp_text_input_v3", "preedit_string")) {
+            ctx.ti_preedit = ctx.gpa.dupe(u8, ev.str(0)) catch null;
+        } else if (ev.is("zwp_text_input_v3", "commit_string")) {
+            ctx.ti_commit = ctx.gpa.dupe(u8, ev.str(0)) catch null;
+        } else if (ev.is("zwp_text_input_v3", "done")) {
+            if (ctx.ti_commit) |t| for (t) |ch| if (ch >= 0x20 and ch != 0x7f) ctx.input.append(ctx.gpa, ch) catch {};
+            ctx.preedit = ctx.ti_preedit orelse "";
+            ctx.ti_commit = null;
+            ctx.ti_preedit = null;
+            if (ctx.ready) ctx.changed();
+        }
     }
 
     /// The selection's text (its best text type) into the line: receive
@@ -398,6 +433,7 @@ const Ctx = struct {
         var prompt: std.ArrayList(u8) = .empty;
         prompt.appendSlice(ctx.gpa, "$ ") catch {};
         prompt.appendSlice(ctx.gpa, ctx.input.items) catch {};
+        prompt.appendSlice(ctx.gpa, ctx.preedit) catch {};
         prompt.append(ctx.gpa, 1) catch {};
         const total = ctx.lines.items.len + 1;
         const first = if (total > n) total - n else 0;
@@ -528,6 +564,11 @@ pub fn run(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, args: []
         ctx.ddm = c.mustBind("wl_data_device_manager", 3);
         ctx.data_device = c.new("wl_data_device");
         c.send(ctx.ddm, "wl_data_device_manager", "get_data_device", &.{ .{ .new_id = ctx.data_device }, .{ .object = ctx.app.seat } });
+    }
+    if (ctx.app.seat != 0 and c.global("zwp_text_input_manager_v3") != null) {
+        const tim = c.mustBind("zwp_text_input_manager_v3", 1);
+        ctx.text_input = c.new("zwp_text_input_v3");
+        c.send(tim, "zwp_text_input_manager_v3", "get_text_input", &.{ .{ .new_id = ctx.text_input }, .{ .object = ctx.app.seat } });
     }
     c.roundtrip(&ctx);
     try ctx.title.appendSlice(gpa, "term");

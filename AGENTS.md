@@ -183,6 +183,14 @@ any of them (update this list when it does).
   follows, else the relay's core goes back to US. Input's level fixes and
   headless type() go by `engine.keymap()` (char → key + level), never a
   hardcoded US table.
+- Input method (`zwp_input_method_manager_v2` 1): one per seat, a second
+  gets `unavailable`; active while the keyboard-focused client's text input
+  is enabled (activate + its surrounding text/cause/content type + done,
+  state + done per text-input commit, deactivate + done). Its commit is
+  applied to that text input as preedit/delete/commit_string + done. One
+  preedit per text input: the latest source (it or the page's composition)
+  wins, a source's cleanup clears only its own. Popup surface and keyboard
+  grab are inert (no keymap fd is ever sent: FD RULE).
 - Presentation feedback is the core's on every link (latched by commit,
   presented/discarded at the next tick); `presented` crosses as a PRESENTED
   frame whose time the relay overwrites with its CLOCK_MONOTONIC — no

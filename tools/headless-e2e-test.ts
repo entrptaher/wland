@@ -509,6 +509,29 @@ async function foot() {
   await settle();
   check(hash(hl.screenshot()) !== hash(shot0), 'typing changed the pixels');
 
+  // an input method (the `ime` fixture: Hex's live typing) types into foot's
+  // enabled text input: activated with its content type, a preedit, then
+  // the commit string; Enter runs what it committed
+  const imeHold = runApp(need('ime', ['--hold', '1500', `printf '\\033]2;IME-COMMIT\\007'`])!);
+  let imeOut = '';
+  imeHold.stdout!.on('data', (c) => { imeOut += c; });
+  await until(() => /^committed$/m.test(imeOut), 5000, 'the input method to commit');
+  check(/^activate$/m.test(imeOut) && /^content_type 0 13$/m.test(imeOut),
+    `the input method activated by foot's text input (purpose terminal): ${imeOut.trim().split('\n').join(' · ')}`);
+  // one per seat: a second one, while the first holds it, is unavailable
+  const second = await exec(need('ime', ['--timeout', '2000', 'x'])!, 5000);
+  check(second.status === 3 && second.stdout.trim() === 'unavailable', `a second input method is unavailable (exit ${second.status}: ${second.stdout.trim()})`);
+  await until(() => !alive(imeHold), 5000, 'the input method to let go');
+  check(imeHold.exitCode === 0, 'the first one destroyed its input method and exited');
+  hl.press('Enter');
+  await until(() => titles.includes('IME-COMMIT'), 5000, 'foot to run what the input method committed');
+  check(hl.windows()[0]!.title === 'IME-COMMIT', 'the committed text reached the shell');
+  // the seat is free again: a preedit, then the commit
+  const again = await exec(need('ime', ['--preedit', 'pre', `printf '\\033]2;IME-AGAIN\\007'`])!, 10000);
+  check(again.status === 0 && /^committed$/m.test(again.stdout), 'a new input method takes the seat once the first is gone');
+  hl.press('Enter');
+  await until(() => titles.includes('IME-AGAIN'), 5000, 'foot to run the second commit');
+
   // the keypad: NumLock is on (Mod2 locked) so its digits are digits; off, they
   // navigate (KP_Home…) and type nothing
   hl.type(`printf '\\033]2;KP-`);

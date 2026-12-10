@@ -135,7 +135,9 @@ import lib/ source, never dist/.
   `dmabuf.zig` (a linux-dmabuf GPU client over memfds), `external.zig`
   (wland_external_buffer_manager_v1: two ids committed in turn, wl_shm when
   the global is absent; no real app speaks it), `touch.zig`
-  (weston-simple-touch: wl_touch; its title strip moves it by a finger).
+  (weston-simple-touch: wl_touch; its title strip moves it by a finger),
+  `ime.zig` (Hex's live typing: a zwp_input_method_v2 that commits into
+  the focused text input; the fixture in both app sets).
   `test/support/apps.ts` maps E2E roles to a fixture or the real app.
   `test/support/` — plain-JS Wayland helpers for tests (STREAM encoder, JS
   relay, synthetic clients, kwshm fake), `handles-procfd.ts` (a Node procfd

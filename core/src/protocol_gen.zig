@@ -369,6 +369,41 @@ pub const interfaces = [_]Interface{
         .{ .name = "get_text_input", .args = &.{ .new_id, .object }, .new_id_interface = "zwp_text_input_v3", },
     }, .events = &.{
     } },
+    .{ .name = "zwp_input_method_v2", .version = 1, .requests = &.{
+        .{ .name = "commit_string", .args = &.{ .string }, },
+        .{ .name = "set_preedit_string", .args = &.{ .string, .int, .int }, },
+        .{ .name = "delete_surrounding_text", .args = &.{ .uint, .uint }, },
+        .{ .name = "commit", .args = &.{ .uint }, },
+        .{ .name = "get_input_popup_surface", .args = &.{ .new_id, .object }, .new_id_interface = "zwp_input_popup_surface_v2", },
+        .{ .name = "grab_keyboard", .args = &.{ .new_id }, .new_id_interface = "zwp_input_method_keyboard_grab_v2", },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "activate", .args = &.{  }, },
+        .{ .name = "deactivate", .args = &.{  }, },
+        .{ .name = "surrounding_text", .args = &.{ .string, .uint, .uint }, },
+        .{ .name = "text_change_cause", .args = &.{ .uint }, },
+        .{ .name = "content_type", .args = &.{ .uint, .uint }, },
+        .{ .name = "done", .args = &.{  }, },
+        .{ .name = "unavailable", .args = &.{  }, },
+    } },
+    .{ .name = "zwp_input_popup_surface_v2", .version = 1, .requests = &.{
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "text_input_rectangle", .args = &.{ .int, .int, .int, .int }, },
+    } },
+    .{ .name = "zwp_input_method_keyboard_grab_v2", .version = 1, .requests = &.{
+        .{ .name = "release", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "keymap", .args = &.{ .uint, .fd, .uint }, },
+        .{ .name = "key", .args = &.{ .uint, .uint, .uint, .uint }, },
+        .{ .name = "modifiers", .args = &.{ .uint, .uint, .uint, .uint, .uint }, },
+        .{ .name = "repeat_info", .args = &.{ .int, .int }, },
+    } },
+    .{ .name = "zwp_input_method_manager_v2", .version = 1, .requests = &.{
+        .{ .name = "get_input_method", .args = &.{ .object, .new_id }, .new_id_interface = "zwp_input_method_v2", },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+    } },
     .{ .name = "zwp_primary_selection_device_manager_v1", .version = 1, .requests = &.{
         .{ .name = "create_source", .args = &.{ .new_id }, .new_id_interface = "zwp_primary_selection_source_v1", },
         .{ .name = "get_device", .args = &.{ .new_id, .object }, .new_id_interface = "zwp_primary_selection_device_v1", },

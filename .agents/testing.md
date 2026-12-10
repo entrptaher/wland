@@ -168,7 +168,7 @@ apps do through the compositor is checked without a browser, by
 | `lib/client.ts`, the server's page serving and takeover | run-poc `foot takeover` |
 | Anything browser-facing that may differ in Gecko (input, present, view, client) | also `node tools/firefox-smoke.ts` (headless Firefox, its own port 8951 / BiDi 9351 / socket `wayland-ffsmoke`) |
 | `test/support/`, `test/browser/` | `node --test test/*.test.ts` + run-poc `handle-demo` (its `sab=1` modes load through `test/support/isolated.ts`, a COOP/COEP mirror of wlandr: wlandr's own pages can't make a SharedArrayBuffer) + `node tools/firefox-smoke.ts` |
-| `test/fixture/` (wland-fixture), `test/support/apps.ts` | `zig build` + both Node E2Es + the run-poc groups using the mode changed (`term`: foot, states; `files`: gtk, pagednd; `cursor`: cursor, touch; `constraints`; `touch`; `browser` is headless-e2e only) |
+| `test/fixture/` (wland-fixture), `test/support/apps.ts` | `zig build` + both Node E2Es + the run-poc groups using the mode changed (`term`: foot, states; `files`: gtk, pagednd; `cursor`: cursor, touch; `constraints`; `touch`; `browser` and `ime` are headless-e2e only) |
 | `web/` | nothing here: build it and look (`tools/run-poc.sh --demo`) |
 | Before a release, or a change that cuts across the above | all of the above: `npm test`, both Node E2Es, the whole `tools/run-poc.sh`; then the same with `WLAND_E2E_APPS=real` |
 

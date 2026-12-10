@@ -85,6 +85,13 @@ pub const globals = [_]Global{
     // fd-free at every version.
     .{ .name = 17, .interface = "wp_presentation", .version = 3 },
     // (18 is wland_external_buffer_manager_v1, below: advertised per link)
+    // input-method-unstable-v2 (wlroots family): a client becomes the seat's
+    // input method (one at a time; another gets `unavailable`) and types
+    // into the keyboard-focused client's enabled zwp_text_input_v3 — a
+    // second source of the same preedit/commit events as the browser's
+    // composition (see InputMethod). Its only fd is the keyboard grab's
+    // keymap EVENT, never sent (the grab is inert): FD RULE holds.
+    .{ .name = 19, .interface = "zwp_input_method_manager_v2", .version = 1 },
 };
 
 /// linux-dmabuf, advertised only when the relay takes dmabufs: it says so
@@ -1051,6 +1058,18 @@ const Conn = struct {
     /// the embedder so the OS IME candidate window can sit by the text cursor
     ti_cursor: TextCursorRect = .{},
     ti_pending_cursor: TextCursorRect = .{},
+    /// surrounding text, change cause and content type: current (latched
+    /// at commit) and pending. The core only forwards them to the seat's
+    /// input method (InputMethod); the browser path doesn't read them.
+    ti_state: TextInputState = .{},
+    ti_pending_state: TextInputState = .{},
+    /// the commit being latched carried an enable (enable resets state, and
+    /// the input method is told `activate` again)
+    ti_pending_enable_req: bool = false,
+    /// the text input's standing preedit came from the input method (its
+    /// cleanup clears it); a browser preedit or commit, or any done without
+    /// a preedit, takes it back (TextInputState: one preedit per text input)
+    ti_preedit_im: bool = false,
     /// zwp_linux_buffer_params_v1 id → the planes `add` set so far. The fds
     /// and plane geometry are the relay's; only what protocol errors need
     /// lives here.
@@ -1066,6 +1085,85 @@ const DmabufParams = struct {
 };
 
 const TextCursorRect = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
+
+/// zwp_text_input_v3's state that only an input method reads. Pending
+/// persists across commits (a client may send it once) except the change
+/// cause, which goes back to input_method (0) after each commit; enable
+/// resets all of it (spec). `surrounding` is owned (≤ max_text_len).
+const TextInputState = struct {
+    surrounding: ?[]u8 = null,
+    cursor: u32 = 0,
+    anchor: u32 = 0,
+    cause: u32 = 0,
+    content_set: bool = false,
+    hint: u32 = 0,
+    purpose: u32 = 0,
+
+    fn deinit(s: *TextInputState, gpa: std.mem.Allocator) void {
+        if (s.surrounding) |t| gpa.free(t);
+        s.* = .{};
+    }
+
+    /// `dst` becomes a copy of `src` (its own surrounding text).
+    fn copyFrom(dst: *TextInputState, gpa: std.mem.Allocator, src: *const TextInputState) void {
+        dst.deinit(gpa);
+        dst.* = src.*;
+        dst.surrounding = null;
+        if (src.surrounding) |t| dst.surrounding = gpa.dupe(u8, t) catch null;
+    }
+};
+
+/// The seat's zwp_input_method_v2 (one per link: the core has one seat).
+/// Active while the keyboard-focused client has an entered, ENABLED text
+/// input (`target`): it is told activate + that text input's state + done,
+/// state + done on each of the text input's commits, deactivate + done
+/// when it is disabled, loses focus or goes. Its commit applies the
+/// pending set_preedit_string / delete_surrounding_text / commit_string to
+/// the target as preedit_string / delete_surrounding_text / commit_string +
+/// done — whatever commit's serial says (spec: proceed as normal; a
+/// mismatch is only logged).
+///
+/// Coexistence with the browser's composition (textInputPreedit/
+/// CommitString, the other source of those events): a text input shows one
+/// preedit, and each done replaces it, so the latest source wins; a
+/// source's cleanup clears only a preedit it set (`Conn.ti_preedit_im`).
+/// The page's own composition isn't cancelled: its next update takes over.
+///
+/// get_input_popup_surface and grab_keyboard make inert objects: the popup
+/// surface is never mapped (no role, no text_input_rectangle), the grab
+/// gets no events (no keymap: its fd; keys keep going to the focused
+/// client).
+const InputMethod = struct {
+    conn: u32,
+    id: u32,
+    /// conn whose text input it is active for (0: inactive)
+    target: u32 = 0,
+    /// done events sent (what commit's serial should say)
+    dones: u32 = 0,
+    // pending, applied at commit (owned)
+    preedit: ?[]u8 = null,
+    preedit_begin: i32 = 0,
+    preedit_end: i32 = 0,
+    commit: ?[]u8 = null,
+    delete_before: u32 = 0,
+    delete_after: u32 = 0,
+
+    fn clearPending(im: *InputMethod, gpa: std.mem.Allocator) void {
+        if (im.preedit) |t| gpa.free(t);
+        if (im.commit) |t| gpa.free(t);
+        im.preedit = null;
+        im.commit = null;
+        im.preedit_begin = 0;
+        im.preedit_end = 0;
+        im.delete_before = 0;
+        im.delete_after = 0;
+    }
+};
+
+/// The longest string either protocol carries (text-input-v3 and
+/// input-method-v2: "can not be longer than 4000 bytes"); sendEvent's
+/// buffer holds one with its message.
+const max_text_len = 4000;
 
 /// A wl_surface.frame callback. The request is double-buffered surface
 /// state: `committed` flips when its surface commits, and only committed
@@ -1242,6 +1340,8 @@ pub const Compositor = struct {
     own_drag: ?OwnDrag = null,
     /// Generation of the last own drag (never 0).
     own_drag_gen: u32 = 0,
+    /// The seat's zwp_input_method_v2, if a client holds it (InputMethod).
+    input_method: ?InputMethod = null,
     /// What the target of the embedder's own drag would do with a drop
     /// now changed: `action` dnd_action_copy / dnd_action_move, 0 = nothing
     /// (no target, not accepted, no common action) — a page's dropEffect.
@@ -1359,6 +1459,7 @@ pub const Compositor = struct {
         if (self.dmabuf) |d| self.gpa.free(d.table);
         if (self.own_selection) |*own| own.deinit(self.gpa);
         if (self.own_drag) |*own| own.deinit(self.gpa);
+        if (self.input_method) |*im| im.clearPending(self.gpa);
         if (self.keymap.ptr != keymap_text.ptr) self.gpa.free(self.keymap);
     }
 
@@ -1458,6 +1559,8 @@ pub const Compositor = struct {
         conn.frac_scales.deinit(self.gpa);
         conn.dmabuf_params.deinit(self.gpa);
         conn.constraints.deinit(self.gpa);
+        conn.ti_state.deinit(self.gpa);
+        conn.ti_pending_state.deinit(self.gpa);
         self.gpa.destroy(conn);
     }
 
@@ -1489,6 +1592,13 @@ pub const Compositor = struct {
                 if (self.pointer_lock_fn) |f| f(self.ctx, conn_id, 0);
             }
             self.destroyConn(kv.value);
+        }
+        // the seat's input method: its client went (a preedit it left is
+        // cleared), or the text input it served did (deactivate)
+        if (self.input_method) |im| {
+            if (im.conn == conn_id) {
+                self.imDrop();
+            } else if (im.target == conn_id) self.imDeactivate();
         }
         if (self.selection) |sel| {
             if (sel.conn == conn_id) {
@@ -2207,35 +2317,72 @@ pub const Compositor = struct {
             // one seat → one text input; the object is auto-tracked by
             // trackNewIds. If keyboard focus is already on a toplevel, the
             // enter must fire now (enter follows keyboard focus, spec).
+            // (a second one replaces the first: the input method, if it
+            // served the old one, is told it went)
+            if (conn.text_input_id != 0) {
+                conn.ti_focus_surface = 0;
+                conn.ti_enabled = false;
+                self.imFollow(conn_id, conn);
+            }
             conn.text_input_id = args[0].new_id;
             conn.ti_enabled = false;
             conn.ti_pending_enable = false;
+            conn.ti_pending_enable_req = false;
             conn.ti_cursor = .{};
             conn.ti_pending_cursor = .{};
+            conn.ti_state.deinit(self.gpa);
+            conn.ti_pending_state.deinit(self.gpa);
+            conn.ti_preedit_im = false;
             conn.ti_focus_surface = 0;
             if (conn.keyboard_focus != 0) self.textInputEnter(conn_id, conn, conn.keyboard_focus);
         } else if (std.mem.eql(u8, iface.name, "zwp_text_input_v3")) {
-            if (std.mem.eql(u8, msg.name, "enable")) {
+            if (header.object_id != conn.text_input_id) {
+                // a replaced text input (a second get_text_input): inert
+            } else if (std.mem.eql(u8, msg.name, "enable")) {
                 // enable resets ALL double-buffered state (spec); it is applied
                 // on the next commit
                 conn.ti_pending_enable = true;
+                conn.ti_pending_enable_req = true;
                 conn.ti_pending_cursor = .{};
+                conn.ti_pending_state.deinit(self.gpa);
             } else if (std.mem.eql(u8, msg.name, "disable")) {
                 conn.ti_pending_enable = false;
             } else if (std.mem.eql(u8, msg.name, "set_cursor_rectangle")) {
                 conn.ti_pending_cursor = .{ .x = args[0].int, .y = args[1].int, .w = args[2].int, .h = args[3].int };
+            } else if (std.mem.eql(u8, msg.name, "set_surrounding_text")) {
+                // args: text, cursor, anchor (byte offsets). Kept for the
+                // input method only, cut to what its event can carry.
+                const text = clampUtf8(args[0].string orelse "");
+                const st = &conn.ti_pending_state;
+                if (st.surrounding) |t| self.gpa.free(t);
+                st.surrounding = self.gpa.dupe(u8, text) catch null;
+                const len: u32 = @intCast(text.len);
+                st.cursor = @min(@as(u32, @bitCast(args[1].int)), len);
+                st.anchor = @min(@as(u32, @bitCast(args[2].int)), len);
+            } else if (std.mem.eql(u8, msg.name, "set_text_change_cause")) {
+                conn.ti_pending_state.cause = args[0].uint;
+            } else if (std.mem.eql(u8, msg.name, "set_content_type")) {
+                conn.ti_pending_state.content_set = true;
+                conn.ti_pending_state.hint = args[0].uint;
+                conn.ti_pending_state.purpose = args[1].uint;
             } else if (std.mem.eql(u8, msg.name, "commit")) {
-                // atomically latch pending → current and bump the done serial.
-                // set_surrounding_text/_text_change_cause/_content_type are
-                // decoded (opaque) but unused — we drive composition from the
-                // browser, not from surrounding-text-aware input methods.
+                // atomically latch pending → current and bump the done serial
                 conn.ti_serial +%= 1;
                 conn.ti_enabled = conn.ti_pending_enable;
                 conn.ti_cursor = conn.ti_pending_cursor;
+                conn.ti_state.copyFrom(self.gpa, &conn.ti_pending_state);
+                conn.ti_pending_state.cause = 0; // input_method again
+                const enable_req = conn.ti_pending_enable_req;
+                conn.ti_pending_enable_req = false;
+                if (enable_req) conn.ti_preedit_im = false; // a fresh field
+                self.imTextInputCommitted(conn_id, conn, enable_req);
                 self.textInputNotify(conn_id, conn);
             }
-            // set_surrounding_text / set_text_change_cause / set_content_type
-            // fall through: decoded, no state we act on.
+        } else if (std.mem.eql(u8, iface.name, "zwp_input_method_manager_v2") and std.mem.eql(u8, msg.name, "get_input_method")) {
+            // args: seat, input_method (new; tracked by trackNewIds)
+            self.imCreate(conn_id, args[1].new_id);
+        } else if (std.mem.eql(u8, iface.name, "zwp_input_method_v2")) {
+            try self.imRequest(conn_id, header.object_id, msg.name, args);
         } else if (std.mem.eql(u8, iface.name, "zwp_linux_dmabuf_v1")) {
             if (std.mem.eql(u8, msg.name, "create_params")) {
                 try conn.dmabuf_params.put(self.gpa, args[0].new_id, .{});
@@ -2618,7 +2765,14 @@ pub const Compositor = struct {
                     conn.ti_focus_surface = 0;
                     conn.ti_enabled = false;
                     conn.ti_pending_enable = false;
+                    conn.ti_preedit_im = false;
                     self.textInputNotify(conn_id, conn);
+                }
+            } else if (std.mem.eql(u8, iface.name, "zwp_input_method_v2")) {
+                // the input method lets go of the seat: a preedit it left
+                // on the text input is cleared
+                if (self.input_method) |im| {
+                    if (im.conn == conn_id and im.id == header.object_id) self.imDrop();
                 }
             } else if (std.mem.eql(u8, iface.name, "zxdg_toplevel_decoration_v1")) {
                 // client-side again at the next commit (setDecorated there)
@@ -5732,8 +5886,10 @@ pub const Compositor = struct {
         self.textInputNotify(conn_id, conn);
     }
 
-    /// Tell the embedder whether composition should route to this conn now.
+    /// Tell the embedder whether composition should route to this conn now
+    /// (and the seat's input method, which follows the same state).
     fn textInputNotify(self: *Compositor, conn_id: u32, conn: *Conn) void {
+        self.imFollow(conn_id, conn);
         const f = self.text_input_fn orelse return;
         const active = conn.text_input_id != 0 and conn.ti_focus_surface != 0 and conn.ti_enabled;
         const c = conn.ti_cursor;
@@ -5745,6 +5901,7 @@ pub const Compositor = struct {
     pub fn textInputPreedit(self: *Compositor, conn_id: u32, text: []const u8, cursor_begin: i32, cursor_end: i32) void {
         const conn = self.conns.get(conn_id) orelse return;
         if (!self.textInputActive(conn)) return;
+        conn.ti_preedit_im = false; // the latest source's preedit (InputMethod)
         self.sendEvent(conn_id, conn.text_input_id, "zwp_text_input_v3", "preedit_string", &.{
             .{ .string = clampUtf8(text) }, .{ .int = cursor_begin }, .{ .int = cursor_end },
         });
@@ -5757,6 +5914,7 @@ pub const Compositor = struct {
     pub fn textInputCommitString(self: *Compositor, conn_id: u32, text: []const u8) void {
         const conn = self.conns.get(conn_id) orelse return;
         if (!self.textInputActive(conn)) return;
+        conn.ti_preedit_im = false;
         self.sendEvent(conn_id, conn.text_input_id, "zwp_text_input_v3", "commit_string", &.{.{ .string = clampUtf8(text) }});
         self.sendEvent(conn_id, conn.text_input_id, "zwp_text_input_v3", "done", &.{.{ .uint = conn.ti_serial }});
     }
@@ -5766,11 +5924,155 @@ pub const Compositor = struct {
         return conn.text_input_id != 0 and conn.ti_focus_surface != 0 and conn.ti_enabled;
     }
 
-    /// Composition strings are tiny, but sendEvent encodes into a fixed 1024B
-    /// buffer with no bounds check — clamp to a safe UTF-8 boundary so a
-    /// pathological source can't overrun it.
+    // ---- zwp_input_method_v2 (InputMethod) ----
+
+    /// get_input_method: the seat's input method, unless a client already
+    /// holds it — then this object gets `unavailable` as its only event and
+    /// stays inert (its requests are ignored).
+    fn imCreate(self: *Compositor, conn_id: u32, id: u32) void {
+        if (self.input_method != null) {
+            self.sendEvent(conn_id, id, "zwp_input_method_v2", "unavailable", &.{});
+            return;
+        }
+        self.input_method = .{ .conn = conn_id, .id = id };
+        // a text input already waiting for one: activate now
+        var it = self.conns.iterator();
+        while (it.next()) |kv| {
+            if (textInputActive(self, kv.value_ptr.*)) {
+                self.imActivate(kv.key_ptr.*, kv.value_ptr.*);
+                break;
+            }
+        }
+    }
+
+    /// The text input's activity may have changed (enter, leave, disable,
+    /// destroy): the input method follows. Idempotent.
+    fn imFollow(self: *Compositor, conn_id: u32, conn: *Conn) void {
+        const im = self.input_method orelse return;
+        const active = self.textInputActive(conn);
+        if (active and im.target != conn_id) {
+            self.imActivate(conn_id, conn);
+        } else if (!active and im.target == conn_id) self.imDeactivate();
+    }
+
+    /// The text input committed (state already latched): a fresh enable is
+    /// an activate (state reset), any other commit while active passes its
+    /// state on; becoming inactive is imFollow's.
+    fn imTextInputCommitted(self: *Compositor, conn_id: u32, conn: *Conn, enable_req: bool) void {
+        const im = self.input_method orelse return;
+        if (!self.textInputActive(conn)) return; // (textInputNotify → imFollow)
+        if (im.target != conn_id or enable_req) return self.imActivate(conn_id, conn);
+        self.imSendState(conn);
+        self.imDone();
+    }
+
+    /// activate + the text input's state + done: the input method now
+    /// serves this conn's text input, its pending requests reset (spec).
+    fn imActivate(self: *Compositor, conn_id: u32, conn: *Conn) void {
+        const im = &(self.input_method orelse return);
+        if (im.target != 0 and im.target != conn_id) self.imClearPreedit(im.target);
+        im.target = conn_id;
+        im.clearPending(self.gpa);
+        self.sendEvent(im.conn, im.id, "zwp_input_method_v2", "activate", &.{});
+        self.imSendState(conn);
+        self.imDone();
+    }
+
+    fn imDeactivate(self: *Compositor) void {
+        const im = &(self.input_method orelse return);
+        if (im.target == 0) return;
+        im.target = 0;
+        im.clearPending(self.gpa);
+        self.sendEvent(im.conn, im.id, "zwp_input_method_v2", "deactivate", &.{});
+        self.imDone();
+    }
+
+    /// surrounding_text (if the text input sent any), text_change_cause,
+    /// content_type (if sent) — what wlroots passes on, before a done.
+    fn imSendState(self: *Compositor, conn: *Conn) void {
+        const im = self.input_method orelse return;
+        const st = &conn.ti_state;
+        if (st.surrounding) |t| self.sendEvent(im.conn, im.id, "zwp_input_method_v2", "surrounding_text", &.{
+            .{ .string = t }, .{ .uint = st.cursor }, .{ .uint = st.anchor },
+        });
+        self.sendEvent(im.conn, im.id, "zwp_input_method_v2", "text_change_cause", &.{.{ .uint = st.cause }});
+        if (st.content_set) self.sendEvent(im.conn, im.id, "zwp_input_method_v2", "content_type", &.{
+            .{ .uint = st.hint }, .{ .uint = st.purpose },
+        });
+    }
+
+    fn imDone(self: *Compositor) void {
+        const im = &(self.input_method orelse return);
+        im.dones +%= 1;
+        self.sendEvent(im.conn, im.id, "zwp_input_method_v2", "done", &.{});
+    }
+
+    /// A request on a zwp_input_method_v2. Only the seat's own acts; an
+    /// object that was told `unavailable` is inert.
+    fn imRequest(self: *Compositor, conn_id: u32, object_id: u32, name: []const u8, args: []const wire.Value) !void {
+        const im = &(self.input_method orelse return);
+        if (im.conn != conn_id or im.id != object_id) return;
+        if (std.mem.eql(u8, name, "commit_string")) {
+            const text = clampUtf8(args[0].string orelse "");
+            if (im.commit) |t| self.gpa.free(t);
+            im.commit = try self.gpa.dupe(u8, text);
+        } else if (std.mem.eql(u8, name, "set_preedit_string")) {
+            const text = clampUtf8(args[0].string orelse "");
+            if (im.preedit) |t| self.gpa.free(t);
+            im.preedit = try self.gpa.dupe(u8, text);
+            im.preedit_begin = args[1].int;
+            im.preedit_end = args[2].int;
+        } else if (std.mem.eql(u8, name, "delete_surrounding_text")) {
+            im.delete_before = args[0].uint;
+            im.delete_after = args[1].uint;
+        } else if (std.mem.eql(u8, name, "commit")) {
+            defer im.clearPending(self.gpa);
+            if (args[0].uint != im.dones) self.logf("c{d}: input method commit serial {d}, {d} dones sent (applied anyway)", .{ conn_id, args[0].uint, im.dones });
+            if (im.target == 0) return; // inactive: nothing to apply to
+            const conn = self.conns.get(im.target) orelse return;
+            if (!self.textInputActive(conn)) return;
+            // text-input-v3's done sequence: the preedit is replaced,
+            // surrounding text deleted, the commit inserted, the new
+            // preedit placed (an empty one is no preedit_string at all)
+            const preedit = im.preedit orelse "";
+            if (preedit.len > 0) self.sendEvent(im.target, conn.text_input_id, "zwp_text_input_v3", "preedit_string", &.{
+                .{ .string = preedit }, .{ .int = im.preedit_begin }, .{ .int = im.preedit_end },
+            });
+            if (im.delete_before != 0 or im.delete_after != 0) self.sendEvent(im.target, conn.text_input_id, "zwp_text_input_v3", "delete_surrounding_text", &.{
+                .{ .uint = im.delete_before }, .{ .uint = im.delete_after },
+            });
+            if (im.commit) |t| self.sendEvent(im.target, conn.text_input_id, "zwp_text_input_v3", "commit_string", &.{.{ .string = t }});
+            self.sendEvent(im.target, conn.text_input_id, "zwp_text_input_v3", "done", &.{.{ .uint = conn.ti_serial }});
+            conn.ti_preedit_im = preedit.len > 0;
+        }
+        // get_input_popup_surface / grab_keyboard: inert objects (trackNewIds
+        // made them; InputMethod)
+    }
+
+    /// The seat's input method is gone (destroyed, or its client): a
+    /// preedit it left on its text input is cleared, the seat is free.
+    fn imDrop(self: *Compositor) void {
+        var im = self.input_method orelse return;
+        self.input_method = null;
+        if (im.target != 0) self.imClearPreedit(im.target);
+        im.clearPending(self.gpa);
+    }
+
+    /// A bare done: the text input's preedit, if the input method's, goes
+    /// (no preedit_string before a done = no preedit).
+    fn imClearPreedit(self: *Compositor, conn_id: u32) void {
+        const conn = self.conns.get(conn_id) orelse return;
+        if (!conn.ti_preedit_im) return;
+        conn.ti_preedit_im = false;
+        if (!self.textInputActive(conn)) return;
+        self.sendEvent(conn_id, conn.text_input_id, "zwp_text_input_v3", "done", &.{.{ .uint = conn.ti_serial }});
+    }
+
+    /// Text from a client or the page, cut at a UTF-8 boundary to the
+    /// protocols' 4000 bytes (max_text_len): sendEvent's buffer holds one
+    /// such string with its message, and a client's limit is the same.
     fn clampUtf8(text: []const u8) []const u8 {
-        const max = 800;
+        const max = max_text_len;
         if (text.len <= max) return text;
         var n: usize = max;
         while (n > 0 and (text[n] & 0xc0) == 0x80) n -= 1; // back up off a continuation byte
@@ -6062,9 +6364,10 @@ pub const Compositor = struct {
     ) void {
         const iface = comptime protocol.find(iface_name).?;
         const opcode = comptime iface.eventIndex(event_name).?;
-        var buf: [1024]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         // client-sized strings are capped where they enter (max_mime_len,
-        // clampUtf8); this refusal is the backstop, never a write past buf
+        // clampUtf8 — max_text_len, the most one message carries); this
+        // refusal is the backstop, never a write past buf
         const msg = wire.encode(&buf, object_id, opcode, args) catch {
             self.logf("c{d}: {s}.{s} over {d} B, not sent", .{ conn_id, iface_name, event_name, buf.len });
             return;
@@ -7257,6 +7560,331 @@ test "text-input-v3: enter/leave follows focus, enable/commit serial, preedit/co
     try comp.onWire(1, wire.encodeMessage(&buf, 8, 0, &.{})); // wl_surface.destroy
     try std.testing.expect(findEv(&sink, 11, op_leave) == null); // silent, not a protocol error
     try std.testing.expectEqual(@as(u32, 0), sink.ti_active);
+}
+
+/// input-method-v2 tests: conn 1 is a text-input-v3 app (toplevel 8, text
+/// input 11), conn 2 the input method (seat 3, manager 4, method 5).
+const ImTest = struct {
+    const ti = protocol.find("zwp_text_input_v3").?;
+    const im = protocol.find("zwp_input_method_v2").?;
+
+    fn setup(comp: *Compositor) !void {
+        var buf: [256]u8 = undefined;
+        try comp.connOpen(1);
+        try comp.onWire(1, wire.encodeMessage(&buf, 1, 1, &.{.{ .new_id = 2 }})); // get_registry
+        try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 1 }, .{ .new_id_dynamic = .{ .interface = "wl_compositor", .version = 4, .id = 3 } } }));
+        try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 6 }, .{ .new_id_dynamic = .{ .interface = "xdg_wm_base", .version = 1, .id = 4 } } }));
+        try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 5 } } }));
+        try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 12 }, .{ .new_id_dynamic = .{ .interface = "zwp_text_input_manager_v3", .version = 1, .id = 6 } } }));
+        try comp.onWire(1, wire.encodeMessage(&buf, 5, 1, &.{.{ .new_id = 7 }})); // get_keyboard
+        try comp.onWire(1, wire.encodeMessage(&buf, 3, 0, &.{.{ .new_id = 8 }})); // create_surface
+        try comp.onWire(1, wire.encodeMessage(&buf, 4, 2, &.{ .{ .new_id = 9 }, .{ .object = 8 } })); // get_xdg_surface
+        try comp.onWire(1, wire.encodeMessage(&buf, 9, 1, &.{.{ .new_id = 10 }})); // get_toplevel
+        try comp.onWire(1, wire.encodeMessage(&buf, 6, 1, &.{ .{ .new_id = 11 }, .{ .object = 5 } })); // get_text_input
+        try imConn(comp, 2);
+    }
+
+    /// conn `c`: registry 2, wl_seat 3, zwp_input_method_manager_v2 4
+    fn imConn(comp: *Compositor, c: u32) !void {
+        var buf: [256]u8 = undefined;
+        try comp.connOpen(c);
+        try comp.onWire(c, wire.encodeMessage(&buf, 1, 1, &.{.{ .new_id = 2 }}));
+        try comp.onWire(c, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 1, .id = 3 } } }));
+        try comp.onWire(c, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 19 }, .{ .new_id_dynamic = .{ .interface = "zwp_input_method_manager_v2", .version = 1, .id = 4 } } }));
+    }
+
+    fn getMethod(comp: *Compositor, c: u32, id: u32) !void {
+        var buf: [64]u8 = undefined;
+        try comp.onWire(c, wire.encodeMessage(&buf, 4, comptime protocol.find("zwp_input_method_manager_v2").?.requestIndex("get_input_method").?, &.{ .{ .object = 3 }, .{ .new_id = id } }));
+    }
+
+    fn tiReq(comp: *Compositor, comptime name: []const u8, args: []const wire.Value) !void {
+        var buf: [256]u8 = undefined;
+        try comp.onWire(1, wire.encodeMessage(&buf, 11, comptime ti.requestIndex(name).?, args));
+    }
+
+    fn imReq(comp: *Compositor, c: u32, id: u32, comptime name: []const u8, args: []const wire.Value) !void {
+        var buf: [256]u8 = undefined;
+        try comp.onWire(c, wire.encodeMessage(&buf, id, comptime im.requestIndex(name).?, args));
+    }
+
+    /// enable (+ surrounding text, content type) and commit
+    fn enable(comp: *Compositor) !void {
+        try tiReq(comp, "enable", &.{});
+        try tiReq(comp, "set_surrounding_text", &.{ .{ .string = "hello world" }, .{ .int = 5 }, .{ .int = 5 } });
+        try tiReq(comp, "set_content_type", &.{ .{ .uint = 1 }, .{ .uint = 2 } });
+        try tiReq(comp, "commit", &.{});
+    }
+
+    /// the event names sent to (conn, object), in order, space-separated
+    fn names(sink: *TestSink, iface: *const protocol.Interface, c: u32, obj: u32, out: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(out);
+        for (sink.events.items) |ev| {
+            if (ev.conn_id != c or ev.object_id != obj) continue;
+            if (w.end > 0) w.writeAll(" ") catch {};
+            w.writeAll(iface.events[ev.opcode].name) catch {};
+        }
+        return w.buffered();
+    }
+
+    fn expectEvents(sink: *TestSink, iface: *const protocol.Interface, c: u32, obj: u32, want: []const u8) !void {
+        var out: [512]u8 = undefined;
+        try std.testing.expectEqualStrings(want, names(sink, iface, c, obj, &out));
+    }
+
+    /// the args of the last event `name` to (conn, object)
+    fn lastArgs(sink: *TestSink, comptime iface: *const protocol.Interface, c: u32, obj: u32, comptime name: []const u8, vals: *[wire.max_args]wire.Value) ![]wire.Value {
+        const op = comptime iface.eventIndex(name).?;
+        var i = sink.events.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ev = &sink.events.items[i];
+            if (ev.conn_id != c or ev.object_id != obj or ev.opcode != op) continue;
+            return wire.decodeArgs(ev.bytes[wire.header_size..ev.len], iface.events[op].args, vals);
+        }
+        return error.NoSuchEvent;
+    }
+};
+
+test "input-method-v2: activate follows the focused enabled text input, its state forwarded with done" {
+    const T = ImTest;
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+    try T.setup(&comp);
+
+    // made with no text input active: nothing yet
+    sink.events.clearRetainingCapacity();
+    try T.getMethod(&comp, 2, 5);
+    try T.expectEvents(&sink, T.im, 2, 5, "");
+
+    // focus + enable: activate, then the committed state, then done
+    comp.keyboardEnter(1, 8);
+    try T.expectEvents(&sink, T.im, 2, 5, "");
+    try T.enable(&comp);
+    try T.expectEvents(&sink, T.im, 2, 5, "activate surrounding_text text_change_cause content_type done");
+    var vals: [wire.max_args]wire.Value = undefined;
+    const st = try T.lastArgs(&sink, T.im, 2, 5, "surrounding_text", &vals);
+    try std.testing.expectEqualStrings("hello world", st[0].string.?);
+    try std.testing.expectEqual(@as(u32, 5), st[1].uint);
+    const ct = try T.lastArgs(&sink, T.im, 2, 5, "content_type", &vals);
+    try std.testing.expectEqual(@as(u32, 1), ct[0].uint);
+    try std.testing.expectEqual(@as(u32, 2), ct[1].uint);
+
+    // another commit: its state + done, no activate; the cause is the
+    // commit's own and back to input_method (0) after it
+    sink.events.clearRetainingCapacity();
+    try T.tiReq(&comp, "set_text_change_cause", &.{.{ .uint = 1 }});
+    try T.tiReq(&comp, "commit", &.{});
+    try T.expectEvents(&sink, T.im, 2, 5, "surrounding_text text_change_cause content_type done");
+    try std.testing.expectEqual(@as(u32, 1), (try T.lastArgs(&sink, T.im, 2, 5, "text_change_cause", &vals))[0].uint);
+    sink.events.clearRetainingCapacity();
+    try T.tiReq(&comp, "commit", &.{});
+    try std.testing.expectEqual(@as(u32, 0), (try T.lastArgs(&sink, T.im, 2, 5, "text_change_cause", &vals))[0].uint);
+
+    // a fresh enable while active: activate again (state reset: no
+    // surrounding text or content type unless sent again)
+    sink.events.clearRetainingCapacity();
+    try T.tiReq(&comp, "enable", &.{});
+    try T.tiReq(&comp, "commit", &.{});
+    try T.expectEvents(&sink, T.im, 2, 5, "activate text_change_cause done");
+
+    // disable: deactivate + done
+    sink.events.clearRetainingCapacity();
+    try T.tiReq(&comp, "disable", &.{});
+    try T.tiReq(&comp, "commit", &.{});
+    try T.expectEvents(&sink, T.im, 2, 5, "deactivate done");
+    try std.testing.expectEqual(@as(u32, 5), comp.input_method.?.dones);
+
+    // enabled again, then focus leaves: deactivate
+    try T.enable(&comp);
+    sink.events.clearRetainingCapacity();
+    comp.keyboardLeave(1);
+    try T.expectEvents(&sink, T.im, 2, 5, "deactivate done");
+    // back: the text input is entered but not enabled until it says so
+    sink.events.clearRetainingCapacity();
+    comp.keyboardEnter(1, 8);
+    try T.expectEvents(&sink, T.im, 2, 5, "");
+    try T.enable(&comp);
+    try T.expectEvents(&sink, T.im, 2, 5, "activate surrounding_text text_change_cause content_type done");
+
+    // its surface destroyed: deactivate (no leave to the text input)
+    sink.events.clearRetainingCapacity();
+    var buf: [64]u8 = undefined;
+    try comp.onWire(1, wire.encodeMessage(&buf, 8, 0, &.{})); // wl_surface.destroy
+    try T.expectEvents(&sink, T.im, 2, 5, "deactivate done");
+    try T.expectEvents(&sink, T.ti, 1, 11, "");
+}
+
+test "input-method-v2: commit applies preedit, delete and commit string to the text input with its done serial" {
+    const T = ImTest;
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+    try T.setup(&comp);
+    comp.keyboardEnter(1, 8);
+    try T.enable(&comp); // text input serial 1
+    // made while a text input is waiting: activated at once
+    sink.events.clearRetainingCapacity();
+    try T.getMethod(&comp, 2, 5);
+    try T.expectEvents(&sink, T.im, 2, 5, "activate surrounding_text text_change_cause content_type done");
+
+    // nothing reaches the text input before commit (double-buffered)
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 5, "set_preedit_string", &.{ .{ .string = "hel" }, .{ .int = 3 }, .{ .int = 3 } });
+    try T.expectEvents(&sink, T.ti, 1, 11, "");
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 1 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "preedit_string done");
+    var vals: [wire.max_args]wire.Value = undefined;
+    const pre = try T.lastArgs(&sink, T.ti, 1, 11, "preedit_string", &vals);
+    try std.testing.expectEqualStrings("hel", pre[0].string.?);
+    try std.testing.expectEqual(@as(i32, 3), pre[1].int);
+    try std.testing.expectEqual(@as(u32, 1), (try T.lastArgs(&sink, T.ti, 1, 11, "done", &vals))[0].uint);
+    try std.testing.expect(comp.conns.get(1).?.ti_preedit_im);
+
+    // Hex's finish: empty preedit + commit_string; a delete too
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 5, "set_preedit_string", &.{ .{ .string = "" }, .{ .int = 0 }, .{ .int = 0 } });
+    try T.imReq(&comp, 2, 5, "delete_surrounding_text", &.{ .{ .uint = 2 }, .{ .uint = 1 } });
+    try T.imReq(&comp, 2, 5, "commit_string", &.{.{ .string = "hello" }});
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 1 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "delete_surrounding_text commit_string done");
+    try std.testing.expectEqualStrings("hello", (try T.lastArgs(&sink, T.ti, 1, 11, "commit_string", &vals))[0].string.?);
+    const del = try T.lastArgs(&sink, T.ti, 1, 11, "delete_surrounding_text", &vals);
+    try std.testing.expectEqual(@as(u32, 2), del[0].uint);
+    try std.testing.expectEqual(@as(u32, 1), del[1].uint);
+    try std.testing.expect(!comp.conns.get(1).?.ti_preedit_im);
+
+    // pending state is per commit: a bare commit is a bare done
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 1 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "done");
+
+    // a stale serial is applied anyway (spec: proceed as normal); the
+    // done carries the TEXT INPUT's serial (its commit count: 2 now)
+    try T.tiReq(&comp, "commit", &.{});
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 5, "commit_string", &.{.{ .string = "x" }});
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 0 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "commit_string done");
+    try std.testing.expectEqual(@as(u32, 2), (try T.lastArgs(&sink, T.ti, 1, 11, "done", &vals))[0].uint);
+
+    // inactive (disabled): a commit reaches nobody, and what it carried is
+    // gone by the next activation
+    try T.tiReq(&comp, "disable", &.{});
+    try T.tiReq(&comp, "commit", &.{});
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 5, "commit_string", &.{.{ .string = "lost" }});
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 3 }});
+    try T.imReq(&comp, 2, 5, "set_preedit_string", &.{ .{ .string = "stale" }, .{ .int = 0 }, .{ .int = 0 } });
+    try T.enable(&comp);
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 4 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "done");
+
+    // the longest text the protocols carry (4000 bytes) goes out whole
+    const long = [_]u8{'w'} ** 4000;
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(2, blk: {
+        var big: [4100]u8 = undefined;
+        break :blk wire.encodeMessage(&big, 5, comptime T.im.requestIndex("commit_string").?, &.{.{ .string = &long }});
+    });
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 4 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "commit_string done");
+    try std.testing.expectEqual(@as(usize, 8 + 4 + 4004), sink.events.items[0].len);
+}
+
+test "input-method-v2: one per seat (unavailable), cleanup clears its preedit, the browser's composition coexists" {
+    const T = ImTest;
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    comp.text_input_fn = TestSink.textInput;
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+    try T.setup(&comp);
+    try T.imConn(&comp, 3);
+    comp.keyboardEnter(1, 8);
+    try T.enable(&comp);
+    try T.getMethod(&comp, 2, 5);
+
+    // a second one, from another client or the same: unavailable, its only
+    // event, and inert
+    sink.events.clearRetainingCapacity();
+    try T.getMethod(&comp, 3, 5);
+    try T.getMethod(&comp, 2, 6);
+    try T.expectEvents(&sink, T.im, 3, 5, "unavailable");
+    try T.expectEvents(&sink, T.im, 2, 6, "unavailable");
+    try T.imReq(&comp, 3, 5, "commit_string", &.{.{ .string = "no" }});
+    try T.imReq(&comp, 3, 5, "commit", &.{.{ .uint = 0 }});
+    try T.imReq(&comp, 2, 6, "commit_string", &.{.{ .string = "no" }});
+    try T.imReq(&comp, 2, 6, "commit", &.{.{ .uint = 0 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "");
+    // popup surface and keyboard grab: inert objects, no events (wl_surface
+    // 31 of conn 2's wl_compositor 30)
+    var buf: [64]u8 = undefined;
+    try comp.onWire(2, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 1 }, .{ .new_id_dynamic = .{ .interface = "wl_compositor", .version = 4, .id = 30 } } }));
+    try comp.onWire(2, wire.encodeMessage(&buf, 30, 0, &.{.{ .new_id = 31 }}));
+    try T.imReq(&comp, 2, 5, "get_input_popup_surface", &.{ .{ .new_id = 32 }, .{ .object = 31 } });
+    try T.imReq(&comp, 2, 5, "grab_keyboard", &.{.{ .new_id = 20 }});
+    try std.testing.expect(comp.conns.get(2).?.objects.get(32) != null);
+    try std.testing.expect(comp.conns.get(2).?.objects.get(20) != null);
+    try std.testing.expectEqual(Role.none, comp.surfaceRole(2, 31));
+    try T.expectEvents(&sink, protocol.find("zwp_input_method_keyboard_grab_v2").?, 2, 20, "");
+    try T.expectEvents(&sink, protocol.find("zwp_input_popup_surface_v2").?, 2, 32, "");
+    comp.keyboardKey(1, 0, 30, true); // keys still go to the focused client
+    try std.testing.expectEqual(@as(u16, comptime protocol.find("wl_keyboard").?.eventIndex("key").?), sink.events.items[sink.events.items.len - 1].opcode);
+    try std.testing.expectEqual(@as(u32, 1), sink.events.items[sink.events.items.len - 1].conn_id);
+    // the inert unavailable one destroyed: the seat's own is untouched
+    try T.imReq(&comp, 3, 5, "destroy", &.{});
+    try std.testing.expectEqual(@as(u32, 2), comp.input_method.?.conn);
+
+    // a preedit, then destroy: a bare done clears it, the seat is free
+    try T.imReq(&comp, 2, 5, "set_preedit_string", &.{ .{ .string = "hel" }, .{ .int = 3 }, .{ .int = 3 } });
+    try T.imReq(&comp, 2, 5, "commit", &.{.{ .uint = 1 }});
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 5, "destroy", &.{});
+    try T.expectEvents(&sink, T.ti, 1, 11, "done");
+    try std.testing.expect(comp.input_method == null);
+    // destroyed with no preedit of its own: nothing
+    try T.getMethod(&comp, 3, 6);
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 3, 6, "destroy", &.{});
+    try T.expectEvents(&sink, T.ti, 1, 11, "");
+
+    // its client goes with a preedit up: cleared the same way
+    try T.getMethod(&comp, 3, 7);
+    try T.imReq(&comp, 3, 7, "set_preedit_string", &.{ .{ .string = "abc" }, .{ .int = 3 }, .{ .int = 3 } });
+    try T.imReq(&comp, 3, 7, "commit", &.{.{ .uint = 1 }});
+    sink.events.clearRetainingCapacity();
+    comp.connClose(3);
+    try T.expectEvents(&sink, T.ti, 1, 11, "done");
+    try std.testing.expect(comp.input_method == null);
+
+    // the browser's composition after the input method's preedit takes it
+    // over: the input method's cleanup then leaves it alone
+    try T.getMethod(&comp, 2, 8);
+    try T.imReq(&comp, 2, 8, "set_preedit_string", &.{ .{ .string = "im" }, .{ .int = 2 }, .{ .int = 2 } });
+    try T.imReq(&comp, 2, 8, "commit", &.{.{ .uint = 1 }});
+    comp.textInputPreedit(1, "か", 3, 3);
+    try std.testing.expect(!comp.conns.get(1).?.ti_preedit_im);
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 8, "destroy", &.{});
+    try T.expectEvents(&sink, T.ti, 1, 11, "");
+    // and the input method's commit after the browser's preedit replaces it
+    try T.getMethod(&comp, 2, 9);
+    sink.events.clearRetainingCapacity();
+    try T.imReq(&comp, 2, 9, "commit_string", &.{.{ .string = "hi" }});
+    try T.imReq(&comp, 2, 9, "commit", &.{.{ .uint = 1 }});
+    try T.expectEvents(&sink, T.ti, 1, 11, "commit_string done");
+    // (the embedder keeps routing its composition: text-input state is unchanged)
+    try std.testing.expectEqual(@as(u32, 1), sink.ti_active);
+
+    // the text input's client goes: deactivate + done
+    sink.events.clearRetainingCapacity();
+    comp.connClose(1);
+    try T.expectEvents(&sink, T.im, 2, 9, "deactivate done");
+    try std.testing.expectEqual(@as(u32, 0), comp.input_method.?.target);
 }
 
 test "wp_viewporter: destination/source double-buffering + protocol errors" {
@@ -11760,7 +12388,7 @@ test "clipboard: a client's over-long mime types are ignored at offer (both sour
     // the backstop: an event that does not fit is not sent (and logged)
     sink.events.clearRetainingCapacity();
     const logs = sink.logs;
-    const huge = [_]u8{'e'} ** 2000;
+    const huge = [_]u8{'e'} ** 5000;
     comp.sendEvent(1, 1, "wl_display", "error", &.{ .{ .object = 1 }, .{ .uint = 0 }, .{ .string = &huge } });
     try std.testing.expectEqual(@as(usize, 0), sink.events.items.len);
     try std.testing.expectEqual(logs + 1, sink.logs);

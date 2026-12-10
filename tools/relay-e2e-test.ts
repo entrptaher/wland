@@ -623,7 +623,7 @@ async function main() {
   const globals = ['wl_compositor', 'wl_subcompositor', 'wl_shm', 'wl_seat', 'wl_output', 'xdg_wm_base',
     'wl_data_device_manager', 'zxdg_decoration_manager_v1', 'wp_cursor_shape_manager_v1', 'wp_viewporter',
     'wp_fractional_scale_manager_v1', 'zwp_text_input_manager_v3', 'zwp_primary_selection_device_manager_v1',
-    'zwp_relative_pointer_manager_v1', 'zwp_pointer_constraints_v1', 'wp_presentation'];
+    'zwp_relative_pointer_manager_v1', 'zwp_pointer_constraints_v1', 'wp_presentation', 'zwp_input_method_manager_v2'];
   const missing = globals.filter((g) => !info.stdout.includes(`'${g}'`));
   check(missing.length === 0, `all ${globals.length} globals advertised${missing.length ? ` (missing ${missing})` : ''}`);
   check(/1 = 'XR24'/.test(info.stdout) && /0 = 'AR24'/.test(info.stdout), 'wl_shm formats XRGB8888 + ARGB8888');

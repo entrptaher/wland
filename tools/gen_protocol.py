@@ -13,6 +13,7 @@ XMLS = [
     ROOT / "protocol" / "viewporter.xml",
     ROOT / "protocol" / "fractional-scale-v1.xml",
     ROOT / "protocol" / "text-input-unstable-v3.xml",
+    ROOT / "protocol" / "input-method-unstable-v2.xml",
     ROOT / "protocol" / "primary-selection-unstable-v1.xml",
     ROOT / "protocol" / "linux-dmabuf-v1.xml",
     ROOT / "protocol" / "relative-pointer-unstable-v1.xml",

@@ -35,13 +35,16 @@
 //!                                ids committed in turn; wl_shm without the
 //!                                global (`wlandr --external-buffers` + a page
 //!                                that resolves them offers it)
+//!   ime [--preedit P] [--hold MS] TEXT   Hex's live typing: an input method
+//!                                (zwp_input_method_v2) that commits TEXT into
+//!                                the focused text input
 
 const std = @import("std");
 const wl = @import("wl.zig");
 
 const usage =
     \\usage: wland-fixture <mode> [args]
-    \\modes: info shm presentation copy paste cursor constraints relative term files fullscreen browser dmabuf game touch external
+    \\modes: info shm presentation copy paste cursor constraints relative term files fullscreen browser dmabuf game touch external ime
     \\
 ;
 
@@ -77,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "game", @import("game.zig").run },
         .{ "touch", @import("touch.zig").run },
         .{ "external", @import("external.zig").run },
+        .{ "ime", @import("ime.zig").run },
     };
     inline for (modes) |m| {
         if (std.mem.eql(u8, mode, m[0])) return m[1](gpa, env, args);

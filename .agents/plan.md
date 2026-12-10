@@ -34,7 +34,9 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   1, wp_viewporter 1, wp_fractional_scale_manager_v1 1,
   zwp_text_input_manager_v3 1, zwp_primary_selection_device_manager_v1 1,
   zwp_relative_pointer_manager_v1 1, zwp_pointer_constraints_v1 1,
-  wp_presentation 3;
+  wp_presentation 3, zwp_input_method_manager_v2 1 (input-method-unstable-v2,
+  wlroots family: a guest input method such as Hex's live typing types into
+  the focused text input);
   zwp_linux_dmabuf_v1 4 only when the relay has a dmabuf backend (`wlandr
   --dmabuf`, announced by the FEATURE frame first on the link).
 - New protocol work, in order: (1) FD RULE check of the XML, version by
@@ -734,6 +736,14 @@ Any of them is fair game to lift.
   keyboard inserts uncomposed (beforeinput insertText). An app without an
   enabled text input gets only what its keymap types (no emoji: that
   needs a per-conn keymap swap, wtype's trick).
+- Input method (zwp_input_method_v2): one per seat (the next gets
+  `unavailable`), served by the keyboard-focused client's enabled text
+  input. Its popup surface is never shown and its keyboard grab gets no
+  keys (both inert objects; keys keep going to the focused app). The page's
+  own composition is not cancelled when it takes over: one preedit per text
+  input, the latest source's (compositor.zig `InputMethod`). Any client on
+  the link may bind it and read the focused field's surrounding text (as
+  on wlroots compositors).
 - One zwp_text_input_v3 per client: a second get_text_input replaces the
   first, which gets no leave and no more events (GTK3/4 make one, on their
   seat; Firefox's goes through GTK's). Wayland seat objects beyond 8 of a

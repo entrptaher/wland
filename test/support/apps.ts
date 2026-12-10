@@ -44,7 +44,11 @@ export type AppRole =
   | 'game'
   // wl_touch, read off WAYLAND_DEBUG (weston-simple-touch; the fixture's
   // title strip also moves its window by a finger, the real one's doesn't)
-  | 'touch';
+  | 'touch'
+  // an input method (zwp_input_method_v2) shaped like Hex's live typing: no
+  // packaged app to stand in for, so the fixture in both sets — with real
+  // apps it types into the real foot
+  | 'ime';
 
 export interface AppSpec {
   role: AppRole;
@@ -164,6 +168,7 @@ function real(role: AppRole, args: string[]): AppSpec {
     // no real app (the phases skip it with WLAND_E2E_APPS=real)
     case 'external': return spec('wland-external-client', args);
     case 'touch': return spec('weston-simple-touch', args);
+    case 'ime': return spec('wland-fixture', args); // (never: app() keeps the fixture)
     // SDL2 (sdl2-compat here); no libdecor (its GTK plugin aborts in this
     // container), no audio device needed
     case 'game': return spec('neverball', args, { SDL_VIDEO_DRIVER: 'wayland', SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR: '0', SDL_AUDIODRIVER: 'dummy' });
@@ -178,7 +183,7 @@ function real(role: AppRole, args: string[]): AppSpec {
 /** The command for `role` in the current app set; `args` are the real
  *  app's (the fixture takes the same where it matters). */
 export function app(role: AppRole, args: string[] = []): AppSpec {
-  if (realApps) return real(role, args);
+  if (realApps && role !== 'ime') return real(role, args);
   return { role, cmd: FIXTURE, args: [role, ...args], env: {}, name: `wland-fixture ${role}` };
 }
 
