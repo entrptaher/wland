@@ -4865,9 +4865,17 @@ pub const Compositor = struct {
         const conn = self.conns.get(conn_id) orelse return;
         // (focus is the conn's whether or not it has a wl_pointer yet: one
         // made later is sent this enter then, latePointerEnter)
+        // the enter names the surface: one that is gone (the embedder drew
+        // it a moment ago — a tooltip the app destroyed under the pointer)
+        // would name an id already given back by delete_id, which
+        // libwayland-client refuses ("unknown object", EINVAL) and the
+        // client ends (GTK: "Error reading events from display"). The
+        // pointer is over nothing of this client then: a leave, never that
+        // enter (touchDown and keyboardEnter check the same).
+        const surface = conn.surfaces.getPtr(surface_id) orelse return self.pointerLeave(conn_id);
         // pointer may enter toplevels and subsurfaces (CSD hover), never
         // cursors or dnd icons
-        switch (self.surfaceRole(conn_id, surface_id)) {
+        switch (surface.role) {
             .cursor, .dnd_icon => return,
             else => {},
         }
@@ -8811,6 +8819,67 @@ test "pointer: an enter only ever follows a leave — a repeated one is dropped,
         }
     }
     try std.testing.expectEqual(@as(u32, 15), comp.conns.get(1).?.pointer_focus);
+}
+
+test "pointer: an enter naming a surface that is gone is never sent (a tooltip the app destroyed under the embedder's pointer); the pointer then holds no surface of the client" {
+    const T = WinTest;
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+    try T.setup(&comp, &sink);
+
+    const PTR = 10;
+    const ptr = comptime protocol.find("wl_pointer").?;
+    const enter_op = comptime ptr.eventIndex("enter").?;
+    const leave_op = comptime ptr.eventIndex("leave").?;
+    const frame_op = comptime ptr.eventIndex("frame").?;
+    try T.send(&comp, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 9, .id = 9 } } });
+    try T.send(&comp, 9, 0, &.{.{ .new_id = PTR }});
+    // a tooltip: popup surface 15 (xdg_surface 16, xdg_popup 17), mapped,
+    // and the pointer over it
+    try PopupTest.positioner(&comp, 14, 10, 10, .{ 8, 8 }, 50, 40);
+    try PopupTest.popup(&comp, 15, 7, 14);
+    try T.send(&comp, 15, T.attach_op, &.{ .{ .object = 31 }, .{ .int = 0 }, .{ .int = 0 } });
+    try T.send(&comp, 15, T.commit_op, &.{});
+    comp.pointerEnter(1, 15, 256, 256);
+    try std.testing.expectEqual(@as(u32, 15), comp.conns.get(1).?.pointer_focus);
+
+    // the app destroys it as GTK does (the role objects, then the surface):
+    // the focus goes silently
+    try T.send(&comp, 17, comptime PopupTest.pp.requestIndex("destroy").?, &.{});
+    try T.send(&comp, 16, comptime PopupTest.xs.requestIndex("destroy").?, &.{});
+    try T.send(&comp, 15, comptime T.surf.requestIndex("destroy").?, &.{});
+    try std.testing.expectEqual(@as(u32, 0), comp.conns.get(1).?.pointer_focus);
+    sink.events.clearRetainingCapacity();
+
+    // the embedder, which still drew the tooltip, enters it: nothing (the
+    // enter would name the deleted id 15, and the client would end)
+    comp.pointerEnter(1, 15, 300, 300);
+    try std.testing.expectEqual(@as(usize, 0), sink.events.items.len);
+    try std.testing.expectEqual(@as(u32, 0), comp.conns.get(1).?.pointer_focus);
+
+    // the window still takes the pointer
+    comp.pointerEnter(1, 6, 256, 256);
+    try std.testing.expectEqual(@as(usize, 2), sink.events.items.len); // enter, frame
+    try std.testing.expectEqual(enter_op, sink.events.items[0].opcode);
+    sink.events.clearRetainingCapacity();
+
+    // from the window onto a surface that is gone (or never was): the
+    // window's leave, no enter; the pointer holds nothing of the client
+    comp.pointerEnter(1, 99, 0, 0);
+    var vals: [wire.max_args]wire.Value = undefined;
+    const want = [_]struct { u16, u32 }{ .{ leave_op, 6 }, .{ frame_op, 0 } };
+    try std.testing.expectEqual(want.len, sink.events.items.len);
+    for (want, sink.events.items) |w, ev| {
+        try std.testing.expectEqual(@as(u32, PTR), ev.object_id);
+        try std.testing.expectEqual(w[0], ev.opcode);
+        if (w[1] != 0) {
+            const args = try wire.decodeArgs(ev.bytes[wire.header_size..ev.len], &.{ .uint, .object }, &vals);
+            try std.testing.expectEqual(w[1], args[1].object);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), comp.conns.get(1).?.pointer_focus);
 }
 
 test "hidden by the embedder: suspended, frame callbacks held and feedback discarded (popups too), no focus change, popups kept, input delivered, not minimized; shown again" {

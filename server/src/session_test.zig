@@ -889,6 +889,53 @@ test "session: set_keymap — the viewer's keymap reaches the app's keyboard (in
     try std.testing.expectEqual(builtin, size(c, keyboard));
 }
 
+test "session: a viewer's pointer_enter naming a surface the app destroyed a moment before (a tooltip under the pointer) reaches the app as nothing — no enter names the id delete_id gave back" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.start(gpa);
+    defer rig.stop();
+    const conn: u32 = 1;
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+
+    // a second surface of the app (a tooltip's), then destroyed: delete_id
+    // gives its id back to the app (libwayland-client forgets it then)
+    const tip = c.newId();
+    try c.send(w.compositor, comptime op("wl_compositor", .request, "create_surface"), &.{.{ .new_id = tip }});
+    try rig.roundtrip(c);
+    try c.send(tip, comptime op("wl_surface", .request, "destroy"), &.{});
+    try rig.roundtrip(c);
+    const delete_id = comptime op("wl_display", .event, "delete_id");
+    var given_back = false;
+    for (c.events.items) |e| {
+        if (e.object_id == 1 and e.opcode == delete_id and std.mem.readInt(u32, e.body[0..4], .little) == tip) given_back = true;
+    }
+    try std.testing.expect(given_back);
+
+    // the viewer still drew it and enters it, then enters the window
+    const enter = comptime op("wl_pointer", .event, "enter");
+    try v.call(.pointer_enter, &(le(conn) ++ le(tip) ++ le(256) ++ le(256)));
+    try v.call(.pointer_enter, &(le(conn) ++ le(w.surface) ++ le(256) ++ le(256)));
+    const Pc = struct { c: *Client, p: u32 };
+    try rig.until(Pc{ .c = c, .p = w.pointer }, struct {
+        fn pred(x: Pc) bool {
+            return x.c.count(x.p, comptime op("wl_pointer", .event, "enter")) >= 1;
+        }
+    }.pred);
+    try rig.roundtrip(c);
+    // one enter, the window's: an enter naming `tip` would end a
+    // libwayland client ("unknown object", EINVAL)
+    try std.testing.expectEqual(@as(usize, 1), c.count(w.pointer, enter));
+    try std.testing.expectEqual(w.surface, std.mem.readInt(u32, c.last(w.pointer, enter).?.body[4..8], .little));
+    for (c.events.items) |e| {
+        if (e.object_id == w.pointer and e.opcode == comptime op("wl_pointer", .event, "leave"))
+            try std.testing.expect(std.mem.readInt(u32, e.body[4..8], .little) != tip);
+    }
+}
+
 test "session: touch — touch_bound when the app gets a wl_touch, the touch CALLs reach it, a viewer that goes cancels its points, the next one's replay says the app has one" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
